@@ -13,6 +13,8 @@
   },
   "scripts": {
     "quartz": "./quartz/bootstrap-cli.mjs",
+    "dev": "npx quartz build -d ../scbc-wiki-content --serve",
+    "build:local": "npx quartz build -d ../scbc-wiki-content && cp CNAME public/CNAME",
     "docs": "npx quartz build --serve -d docs",
     "check": "tsc --noEmit && npx prettier . --check",
     "format": "npx prettier . --write",

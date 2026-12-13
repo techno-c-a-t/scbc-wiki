@@ -1,0 +1,18 @@
+services:
+  wiki-hub:
+    build: .
+    container_name: scbc-wiki-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    env_file:
+      - .env
+    volumes:
+      - wiki_backups:/backups
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  wiki_backups:

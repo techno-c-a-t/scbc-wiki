@@ -1,3 +1,66 @@
 @use "./base.scss";
 
-// put your custom CSS here!
+:root {
+  --scbc-radius: 10px;
+  --scbc-card-max-w: 440px;
+}
+
+article h1,
+article h2,
+article h3 {
+  letter-spacing: -0.02em;
+}
+
+article img {
+  border-radius: var(--scbc-radius);
+  border: 1px solid var(--lightgray);
+  max-width: 100%;
+  height: auto;
+}
+
+/* Keep vertical member cards well-proportioned on desktop and mobile */
+article img[src*="assets/cards/"] {
+  display: block;
+  width: 100%;
+  max-width: var(--scbc-card-max-w);
+  margin: 0.75rem 0 1.25rem;
+}
+
+/* Responsive gallery grid for art & card showcases */
+.scbc-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 1rem;
+  margin: 1rem 0 1.5rem;
+}
+
+.scbc-gallery img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  margin: 0;
+}
+
+/* Prevent wide tables from causing horizontal overflow on mobile */
+.table-container,
+article table {
+  max-width: 100%;
+}
+
+.table-container {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Custom callout styling for server abilities */
+.callout[data-callout="ability"] {
+  --color: var(--tertiary);
+  --border: rgba(47, 111, 78, 0.35);
+  --bg: rgba(47, 111, 78, 0.08);
+}
+
+.callout[data-callout="profile"] {
+  --color: var(--secondary);
+  --border: rgba(184, 93, 30, 0.35);
+  --bg: rgba(184, 93, 30, 0.08);
+}

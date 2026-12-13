@@ -1,17 +1,18 @@
-# Quartz v4
+# SCBC Wiki (Engine)
 
-> “[One] who works with the door open gets all kinds of interruptions, but [they] also occasionally gets clues as to what the world is and what might be important.” — Richard Hamming
+Движок **SCBC Wiki** на базе [Quartz v4](https://quartz.jzhao.xyz/). Контент вынесен в отдельный публичный репозиторий [`techno-c-a-t/scbc-wiki-content`](https://github.com/techno-c-a-t/scbc-wiki-content).
 
-Quartz is a set of tools that helps you publish your [digital garden](https://jzhao.xyz/posts/networked-thought) and notes as a website for free.
+## Локальный запуск
 
-🔗 Read the documentation and get started: https://quartz.jzhao.xyz/
+```bash
+npm install
+npm run dev          # локальный сервер с контентом из ../scbc-wiki-content
+npm run build:local  # сборка в public/ + копирование CNAME
+```
 
-[Join the Discord Community](https://discord.gg/cRFFHYye7t)
+## Деплой (`wiki.technocat.cc`)
 
-## Sponsors
-
-<p align="center">
-  <a href="https://github.com/sponsors/jackyzha0">
-    <img src="https://cdn.jsdelivr.net/gh/jackyzha0/jackyzha0/sponsorkit/sponsors.svg" />
-  </a>
-</p>
+1. **GitHub Pages**: в настройках репозитория `techno-c-a-t/scbc-wiki` выбрать `Settings -> Pages -> Source: GitHub Actions` и указать Custom domain `wiki.technocat.cc`.
+2. **Cloudflare DNS**: добавить запись `CNAME` для `wiki` -> `techno-c-a-t.github.io`.
+3. **VPS `wiki-hub`**: см. [`ops/wiki-hub/README.md`](ops/wiki-hub/README.md).
+4. **SSH-ключи**: можно настроить через `setup_git_ssh.sh` в корне `Projects/`.
