@@ -1,4 +1,22 @@
 services:
+  wiki-daemon:
+    build:
+      context: ./ops/wiki-daemon
+      dockerfile: Dockerfile
+    container_name: scbc-wiki-daemon
+    restart: unless-stopped
+    environment:
+      PORT: "8091"
+      DATA_DIR: /data
+      PUBLIC_REPO_DIR: /repo/public
+      ADMIN_PASSWORD: "${WIKI_ADMIN_PASSWORD:-scbc-admin-2026}"
+      JWT_SECRET: "${WIKI_JWT_SECRET:-}"
+    volumes:
+      - wiki_daemon_data:/data
+      - ../scbc-wiki-content:/repo/public:rw
+    security_opt:
+      - no-new-privileges:true
+
   scbc-wiki:
     build:
       context: ..
@@ -8,6 +26,9 @@ services:
         CONTENT_DIR: scbc-wiki-content
     container_name: scbc-wiki
     restart: unless-stopped
+    depends_on:
+      wiki-daemon:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${WIKI_PORT:-8080}:8080"
     read_only: true
@@ -27,10 +48,13 @@ services:
       target: dev
     container_name: scbc-wiki-dev
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${WIKI_PORT:-8080}:8080"
       - "127.0.0.1:3001:3001"
     volumes:
       - ../scbc-wiki-content:/content:ro
       - ./quartz.config.ts:/app/quartz.config.ts:ro
       - ./quartz.layout.ts:/app/quartz.layout.ts:ro
       - ./quartz/styles:/app/quartz/styles:ro
+
+volumes:
+  wiki_daemon_data:

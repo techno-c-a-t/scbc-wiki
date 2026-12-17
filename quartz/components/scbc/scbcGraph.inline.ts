@@ -88,7 +88,7 @@ async function renderGraph(graph: HTMLElement, fullSlug: FullSlug) {
   for (const [source, details] of data.entries()) {
     const outgoing = details.links ?? []
     for (const dest of outgoing) {
-      const target = simplifySlug(dest as FullSlug)
+      const target = simplifySlug(dest as unknown as FullSlug)
       if (validLinks.has(target)) {
         links.push({ source, target })
       }

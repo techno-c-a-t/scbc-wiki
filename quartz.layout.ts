@@ -2,6 +2,8 @@ import { PageLayout, SharedLayout } from "./quartz/cfg"
 import * as Component from "./quartz/components"
 import BrandTitle from "./quartz/components/scbc/BrandTitle"
 import ScbcGraph from "./quartz/components/scbc/ScbcGraph"
+import ScbcAuth from "./quartz/components/scbc/ScbcAuth"
+import ScbcEditor from "./quartz/components/scbc/ScbcEditor"
 
 const explorerConfig = {
   sortFn: (
@@ -70,6 +72,7 @@ export const defaultContentPageLayout: PageLayout = {
     Component.ArticleTitle(),
     Component.ContentMeta(),
     Component.TagList(),
+    ScbcEditor(),
   ],
   left: [
     BrandTitle(),
@@ -81,7 +84,8 @@ export const defaultContentPageLayout: PageLayout = {
           grow: true,
         },
         { Component: Component.Darkmode() },
-        { Component: Component.ReaderMode() },
+        { Component: Component.DesktopOnly(Component.ReaderMode()) },
+        { Component: ScbcAuth() },
       ],
     }),
     Component.Explorer(explorerConfig),
@@ -98,6 +102,7 @@ export const defaultListPageLayout: PageLayout = {
     Component.Breadcrumbs(breadcrumbsConfig),
     Component.ArticleTitle(),
     Component.ContentMeta(),
+    ScbcEditor(),
   ],
   left: [
     BrandTitle(),
@@ -109,6 +114,7 @@ export const defaultListPageLayout: PageLayout = {
           grow: true,
         },
         { Component: Component.Darkmode() },
+        { Component: ScbcAuth() },
       ],
     }),
     Component.Explorer(explorerConfig),
