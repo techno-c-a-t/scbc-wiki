@@ -1,0 +1,9 @@
+**/.git
+**/node_modules
+**/public
+**/.quartz-cache
+**/.obsidian
+**/__pycache__
+_raw_export
+scbc-wiki/ops
+scbc-wiki/docs

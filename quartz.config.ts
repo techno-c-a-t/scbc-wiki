@@ -1,8 +1,10 @@
 import { QuartzConfig } from "./quartz/cfg"
 import * as Plugin from "./quartz/plugins"
+import { ScbcHead } from "./quartz/plugins/scbc/ScbcHead"
 
 /**
  * Quartz 4 Configuration for SCBC Wiki
+ * Theme: Polished Deepslate & Lantern Glow (Dark) / Cartographer's Parchment (Light)
  */
 const config: QuartzConfig = {
   configuration: {
@@ -19,32 +21,33 @@ const config: QuartzConfig = {
       fontOrigin: "googleFonts",
       cdnCaching: true,
       typography: {
-        header: "Manrope",
-        body: "Golos Text",
-        code: "JetBrains Mono",
+        title: { name: "Pixelify Sans", weights: [600, 700] },
+        header: { name: "Onest", weights: [500, 600, 700] },
+        body: { name: "Golos Text", weights: [400, 500, 600, 700] },
+        code: { name: "JetBrains Mono", weights: [400, 500, 600] },
       },
       colors: {
         lightMode: {
-          light: "#f7f6f2",
-          lightgray: "#e7e4dc",
-          gray: "#8a857b",
-          darkgray: "#3a3834",
-          dark: "#1d1c1a",
-          secondary: "#b85d1e",
-          tertiary: "#2f6f4e",
-          highlight: "rgba(184, 93, 30, 0.12)",
-          textHighlight: "#f6d78a88",
+          light: "#f5f1e8",
+          lightgray: "#ddd5c5",
+          gray: "#6b6357",
+          darkgray: "#2c2721",
+          dark: "#181512",
+          secondary: "#1b7558",
+          tertiary: "#a3521b",
+          highlight: "rgba(27, 117, 88, 0.10)",
+          textHighlight: "rgba(229, 174, 83, 0.35)",
         },
         darkMode: {
-          light: "#121418",
-          lightgray: "#252932",
-          gray: "#7b8291",
-          darkgray: "#d6d9e0",
-          dark: "#f1f3f7",
-          secondary: "#e5924c",
-          tertiary: "#55a87a",
-          highlight: "rgba(229, 146, 76, 0.14)",
-          textHighlight: "#b85d1e66",
+          light: "#141618",
+          lightgray: "#272b30",
+          gray: "#8e95a0",
+          darkgray: "#ddd9d0",
+          dark: "#f4f1ea",
+          secondary: "#4ac292",
+          tertiary: "#e6a84e",
+          highlight: "rgba(74, 194, 146, 0.12)",
+          textHighlight: "rgba(230, 168, 78, 0.28)",
         },
       },
     },
@@ -85,6 +88,7 @@ const config: QuartzConfig = {
       Plugin.Favicon(),
       Plugin.NotFoundPage(),
       Plugin.CustomOgImages(),
+      ScbcHead(),
     ],
   },
 }

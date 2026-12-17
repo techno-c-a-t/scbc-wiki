@@ -1,8 +1,12 @@
 import { PageLayout, SharedLayout } from "./quartz/cfg"
 import * as Component from "./quartz/components"
+import BrandTitle from "./quartz/components/scbc/BrandTitle"
 
 const explorerConfig = {
-  sortFn: (a: { slugSegment: string; isFolder: boolean; displayName: string }, b: { slugSegment: string; isFolder: boolean; displayName: string }) => {
+  sortFn: (
+    a: { slugSegment: string; isFolder: boolean; displayName: string },
+    b: { slugSegment: string; isFolder: boolean; displayName: string },
+  ) => {
     const sectionOrder: Record<string, number> = {
       about: 1,
       members: 2,
@@ -25,6 +29,23 @@ const explorerConfig = {
   },
 }
 
+const breadcrumbsConfig = {
+  rootName: "Главная",
+  spacerSymbol: "›",
+}
+
+const graphConfig = {
+  localGraph: {
+    showTags: true,
+    fontSize: 0.65,
+    opacityScale: 1.1,
+  },
+  globalGraph: {
+    showTags: true,
+    fontSize: 0.6,
+  },
+}
+
 export const sharedPageComponents: SharedLayout = {
   head: Component.Head(),
   header: [],
@@ -42,7 +63,7 @@ export const sharedPageComponents: SharedLayout = {
 export const defaultContentPageLayout: PageLayout = {
   beforeBody: [
     Component.ConditionalRender({
-      component: Component.Breadcrumbs(),
+      component: Component.Breadcrumbs(breadcrumbsConfig),
       condition: (page) => page.fileData.slug !== "index",
     }),
     Component.ArticleTitle(),
@@ -50,7 +71,7 @@ export const defaultContentPageLayout: PageLayout = {
     Component.TagList(),
   ],
   left: [
-    Component.PageTitle(),
+    BrandTitle(),
     Component.MobileOnly(Component.Spacer()),
     Component.Flex({
       components: [
@@ -65,16 +86,20 @@ export const defaultContentPageLayout: PageLayout = {
     Component.Explorer(explorerConfig),
   ],
   right: [
-    Component.Graph(),
+    Component.Graph(graphConfig),
     Component.DesktopOnly(Component.TableOfContents()),
     Component.Backlinks(),
   ],
 }
 
 export const defaultListPageLayout: PageLayout = {
-  beforeBody: [Component.Breadcrumbs(), Component.ArticleTitle(), Component.ContentMeta()],
+  beforeBody: [
+    Component.Breadcrumbs(breadcrumbsConfig),
+    Component.ArticleTitle(),
+    Component.ContentMeta(),
+  ],
   left: [
-    Component.PageTitle(),
+    BrandTitle(),
     Component.MobileOnly(Component.Spacer()),
     Component.Flex({
       components: [

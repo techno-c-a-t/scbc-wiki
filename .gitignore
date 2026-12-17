@@ -8,5 +8,7 @@ tsconfig.tsbuildinfo
 .quartz-cache
 private/
 content/
+__pycache__/
+*.pyc
 .replit
 replit.nix

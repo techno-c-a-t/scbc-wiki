@@ -1,0 +1,36 @@
+services:
+  scbc-wiki:
+    build:
+      context: ..
+      dockerfile: scbc-wiki/Dockerfile
+      target: prod
+      args:
+        CONTENT_DIR: scbc-wiki-content
+    container_name: scbc-wiki
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WIKI_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    security_opt:
+      - no-new-privileges:true
+
+  scbc-wiki-dev:
+    profiles:
+      - dev
+    build:
+      context: ..
+      dockerfile: scbc-wiki/Dockerfile
+      target: dev
+    container_name: scbc-wiki-dev
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - ../scbc-wiki-content:/content:ro
+      - ./quartz.config.ts:/app/quartz.config.ts:ro
+      - ./quartz.layout.ts:/app/quartz.layout.ts:ro
+      - ./quartz/styles:/app/quartz/styles:ro
