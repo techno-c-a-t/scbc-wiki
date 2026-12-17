@@ -318,21 +318,36 @@ async function renderGraph(graph: HTMLElement, fullSlug: FullSlug) {
   }
 
   let rafId = 0
+  let drawQueued = false
   let stopped = false
-  function loop() {
-    if (stopped) return
-    draw()
-    rafId = requestAnimationFrame(loop)
+
+  function scheduleDraw() {
+    if (stopped || drawQueued) return
+    drawQueued = true
+    rafId = requestAnimationFrame(() => {
+      drawQueued = false
+      if (stopped) return
+      draw()
+    })
   }
-  rafId = requestAnimationFrame(loop)
+
+  simulation.on("tick", scheduleDraw)
+  scheduleDraw()
 
   const onMouseMove = (e: MouseEvent) => {
     if (isDragging) return
     const rect = canvas.getBoundingClientRect()
-    updateHover(findNodeAt(e.clientX - rect.left, e.clientY - rect.top))
+    const next = findNodeAt(e.clientX - rect.left, e.clientY - rect.top)
+    if (next?.id !== hoveredNode?.id) {
+      updateHover(next)
+      scheduleDraw()
+    }
   }
   const onMouseLeave = () => {
-    if (!isDragging) updateHover(null)
+    if (!isDragging && hoveredNode !== null) {
+      updateHover(null)
+      scheduleDraw()
+    }
   }
   canvas.addEventListener("mousemove", onMouseMove)
   canvas.addEventListener("mouseleave", onMouseLeave)
@@ -385,6 +400,7 @@ async function renderGraph(graph: HTMLElement, fullSlug: FullSlug) {
       .scaleExtent([0.25, 4])
       .on("zoom", (event) => {
         currentTransform = event.transform
+        scheduleDraw()
       })
     sel.call(zoomBehavior).call(zoomBehavior.transform, currentTransform)
   }
@@ -392,6 +408,7 @@ async function renderGraph(graph: HTMLElement, fullSlug: FullSlug) {
   return () => {
     stopped = true
     cancelAnimationFrame(rafId)
+    simulation.on("tick", null)
     simulation.stop()
     canvas.removeEventListener("mousemove", onMouseMove)
     canvas.removeEventListener("mouseleave", onMouseLeave)

@@ -74,8 +74,8 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
         aria-labelledby="scbc-editor-modal-title"
       >
         <div class="scbc-editor-shell">
-          {/* Header */}
-          <header class="scbc-editor-header">
+          {/* Header (div instead of <header> to avoid Quartz global header { margin: 2rem 0 }) */}
+          <div class="scbc-editor-header">
             <div class="scbc-editor-header-left">
               <span class="scbc-mode-pill" data-scbc-mode-pill>
                 Редактирование
@@ -145,9 +145,9 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
                 </svg>
               </button>
             </div>
-          </header>
+          </div>
 
-          {/* Mobile Frontmatter Collapsible Trigger */}
+          {/* Frontmatter Collapsible Trigger (compact strip on both desktop & mobile) */}
           <button
             type="button"
             class="scbc-fm-mobile-toggle"
@@ -444,8 +444,8 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
             </div>
           </div>
 
-          {/* Footer with Commit Message, Counter, Unsaved Confirmation Bar, Actions */}
-          <footer class="scbc-editor-footer">
+          {/* Footer (div instead of <footer> to avoid Quartz global footer { margin-bottom: 4rem; opacity: 0.7 }) */}
+          <div class="scbc-editor-footer">
             {/* Inline Unsaved Confirmation Bar (positioned without shifting footer buttons) */}
             <div
               class="scbc-discard-bar"
@@ -507,7 +507,7 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
                 <span data-scbc-save-label>Сохранить</span>
               </button>
             </div>
-          </footer>
+          </div>
 
           <p class="scbc-sr-only" role="status" aria-live="polite" data-scbc-status></p>
         </div>

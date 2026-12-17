@@ -277,8 +277,7 @@ dialog.scbc-dialog {
   &::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
-    background-color: rgba(12, 14, 17, 0.6);
-    backdrop-filter: blur(2px);
+    background-color: rgba(12, 14, 17, 0.72);
   }
 }
 

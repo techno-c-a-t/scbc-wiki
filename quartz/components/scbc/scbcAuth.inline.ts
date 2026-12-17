@@ -2121,6 +2121,18 @@ window.scbcAuth = bridge
 if (!window.__SCBC_AUTH_BOUND__) {
   window.__SCBC_AUTH_BOUND__ = true
 
+  // Guard against browser autofill synthetic keydown events with undefined evt.key
+  // which otherwise crash Quartz's registerEscapeHandler (o.key.startsWith("Esc")).
+  window.addEventListener(
+    "keydown",
+    (evt: KeyboardEvent) => {
+      if (typeof evt.key !== "string") {
+        evt.stopImmediatePropagation()
+      }
+    },
+    { capture: true },
+  )
+
   document.addEventListener("nav", (e: CustomEventMap["nav"]) => {
     handleNav(String(e.detail?.url || ""))
   })

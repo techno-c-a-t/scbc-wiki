@@ -709,13 +709,15 @@ function updatePreviewNow(dialog: HTMLDialogElement) {
 }
 
 function schedulePreviewUpdate(dialog: HTMLDialogElement) {
+  if (state.viewMode === "edit") return
+  if (state.viewMode === "split" && window.innerWidth < 900) return
   if (state.previewTimer !== null) {
     window.clearTimeout(state.previewTimer)
   }
   state.previewTimer = window.setTimeout(() => {
     state.previewTimer = null
     updatePreviewNow(dialog)
-  }, 60)
+  }, 90)
 }
 
 function setAlert(dialog: HTMLDialogElement, message: string | null) {
