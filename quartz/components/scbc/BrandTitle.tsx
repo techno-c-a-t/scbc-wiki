@@ -55,9 +55,10 @@ BrandTitle.css = `
   color: var(--dark);
   text-decoration: none;
   font-family: var(--titleFont);
-  font-size: 1.55rem;
+  font-size: 1.2rem;
   font-weight: 700;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
 .scbc-brand-link:hover {

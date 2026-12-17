@@ -23,10 +23,10 @@ docker compose --profile dev up --build
 ## Кастомизация (upgrade-safe для `npx quartz update`)
 
 Все изменения вынесены так, чтобы не конфликтовать с ядром Quartz:
-- `quartz.config.ts` / `quartz.layout.ts` — палитры, шрифты (`Pixelify Sans`, `Onest`, `Golos Text`, `JetBrains Mono`), макет, локализация.
+- `quartz.config.ts` / `quartz.layout.ts` — палитры, шрифты (`Unbounded`, `Onest`, `Golos Text`, `JetBrains Mono`), макет, локализация.
 - `quartz/styles/scbc/_minecraft.scss` — токены, микро-фаски Ore UI, рамки-слоты инвентаря и пиксельные SVG-иконки callout-блоков.
-- `quartz/components/scbc/BrandTitle.tsx` — фирменный воксельный логотип.
-- `quartz/plugins/scbc/ScbcHead.tsx` — `color-scheme`, `theme-color` и подключение `Pixelify Sans`.
+- `quartz/components/scbc/BrandTitle.tsx` и `ScbcGraph.tsx` — фирменный воксельный логотип и интерактивный Canvas 2D граф связей (работает без WebGPU/WebGL).
+- `quartz/plugins/scbc/ScbcHead.tsx` — `color-scheme` и `theme-color`.
 - `quartz/static/icon.png` — пиксельная эмблема SCBC (favicon + OG-карточки).
 
 ## Деплой (`wiki.technocat.cc`)

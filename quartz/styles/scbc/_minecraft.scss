@@ -181,12 +181,12 @@ article a.internal {
 }
 
 a.internal.tag-link {
-  font-family: "Pixelify Sans", var(--codeFont), monospace;
-  font-size: 0.82rem;
+  font-family: var(--codeFont);
+  font-size: 0.76rem;
   font-weight: 500;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   border-radius: var(--scbc-radius);
-  padding: 0.18rem 0.5rem;
+  padding: 0.2rem 0.52rem;
   background-color: var(--scbc-surface);
   border: 1px solid var(--scbc-border-strong);
   color: var(--secondary);
@@ -244,6 +244,8 @@ button.global-graph-icon:active {
 
 button.darkmode,
 button.readermode {
+  width: 40px;
+  height: 40px;
   min-width: 40px;
   min-height: 40px;
   display: inline-flex;
@@ -254,16 +256,39 @@ button.readermode {
 
 button.darkmode svg,
 button.readermode svg {
+  position: static;
   top: auto;
   left: auto;
+  width: 18px;
+  height: 18px;
+  display: block;
 }
 
-button.global-graph-icon {
+:root[saved-theme="dark"] .darkmode > .nightIcon,
+:root .darkmode > .dayIcon {
+  display: block;
+}
+
+.graph > .graph-outer > button.global-graph-icon {
+  width: 36px;
+  height: 36px;
   min-width: 36px;
   min-height: 36px;
+  padding: 0;
+  margin: 6px;
+  top: 0;
+  right: 0;
+  opacity: 0.9;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  color: var(--darkgray);
+}
+
+.graph > .graph-outer > button.global-graph-icon svg {
+  width: 16px;
+  height: 16px;
+  display: block;
 }
 
 @media all and ($mobile) {
@@ -288,7 +313,7 @@ button.global-graph-icon {
   }
 
   .scbc-brand-link {
-    font-size: 1.15rem;
+    font-size: 1rem;
     gap: 0.38rem;
     white-space: nowrap;
   }
@@ -320,7 +345,9 @@ button.global-graph-icon {
     margin: 0;
   }
 
-  button.global-graph-icon {
+  .graph > .graph-outer > button.global-graph-icon {
+    width: 40px;
+    height: 40px;
     min-width: 40px;
     min-height: 40px;
   }

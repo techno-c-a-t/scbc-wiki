@@ -21,7 +21,7 @@ const config: QuartzConfig = {
       fontOrigin: "googleFonts",
       cdnCaching: true,
       typography: {
-        title: { name: "Pixelify Sans", weights: [600, 700] },
+        title: { name: "Unbounded", weights: [600, 700] },
         header: { name: "Onest", weights: [500, 600, 700] },
         body: { name: "Golos Text", weights: [400, 500, 600, 700] },
         code: { name: "JetBrains Mono", weights: [400, 500, 600] },

@@ -1,6 +1,7 @@
 import { PageLayout, SharedLayout } from "./quartz/cfg"
 import * as Component from "./quartz/components"
 import BrandTitle from "./quartz/components/scbc/BrandTitle"
+import ScbcGraph from "./quartz/components/scbc/ScbcGraph"
 
 const explorerConfig = {
   sortFn: (
@@ -86,7 +87,7 @@ export const defaultContentPageLayout: PageLayout = {
     Component.Explorer(explorerConfig),
   ],
   right: [
-    Component.Graph(graphConfig),
+    ScbcGraph(graphConfig),
     Component.DesktopOnly(Component.TableOfContents()),
     Component.Backlinks(),
   ],
