@@ -1100,12 +1100,14 @@ dialog.scbc-editor-dialog::backdrop {
   }
 }
 
-/* Native <dialog> Delete Confirmation Modal */
-dialog.scbc-delete-dialog {
+/* Native <dialog> Delete & Move Modals */
+dialog.scbc-delete-dialog,
+dialog.scbc-move-dialog {
   padding: 0;
   margin: auto;
-  width: min(460px, calc(100vw - 1.5rem));
+  width: min(480px, calc(100vw - 1.5rem));
   max-width: calc(100vw - 1.5rem);
+  max-height: 92dvh;
   border: 1px solid var(--scbc-border-strong);
   border-radius: var(--scbc-radius-lg, 4px);
   background-color: var(--scbc-surface);
@@ -1129,9 +1131,29 @@ dialog.scbc-delete-dialog {
   }
 }
 
+.scbc-move-preview {
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--scbc-radius, 2px);
+  background-color: color-mix(in oklab, var(--secondary) 10%, var(--scbc-slot));
+  border: 1px solid color-mix(in oklab, var(--secondary) 45%, var(--scbc-border-strong));
+  font-family: var(--codeFont);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--dark);
+  overflow-wrap: anywhere;
+
+  &.is-invalid {
+    background-color: color-mix(in oklab, var(--scbc-redstone, #ae3838) 12%, var(--scbc-slot));
+    border-color: color-mix(in oklab, var(--scbc-redstone, #ae3838) 55%, var(--scbc-border-strong));
+    color: var(--scbc-redstone, #ae3838);
+  }
+}
+
 .scbc-delete-shell {
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
 }
 
 .scbc-delete-header {
@@ -1142,6 +1164,7 @@ dialog.scbc-delete-dialog {
   padding: 0.65rem 0.9rem;
   background-color: var(--scbc-surface-2);
   border-block-end: 1px solid var(--scbc-border-strong);
+  flex-shrink: 0;
 }
 
 .scbc-delete-heading {
@@ -1157,6 +1180,8 @@ dialog.scbc-delete-dialog {
   flex-direction: column;
   gap: 0.65rem;
   padding: 0.9rem;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .scbc-delete-desc {
@@ -1451,6 +1476,8 @@ dialog.scbc-delete-dialog {
 
 @media (forced-colors: active) {
   dialog.scbc-editor-dialog,
+  dialog.scbc-delete-dialog,
+  dialog.scbc-move-dialog,
   .scbc-btn,
   .scbc-icon-btn,
   .scbc-tb-btn,

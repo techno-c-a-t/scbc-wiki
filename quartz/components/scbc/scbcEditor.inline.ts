@@ -18,6 +18,7 @@ interface EditorState {
   isLoading: boolean
   isUploading: boolean
   isDeleting: boolean
+  isMoving: boolean
   slugManuallyEdited: boolean
   viewMode: "edit" | "split" | "preview"
   previewTimer: number | null
@@ -94,6 +95,7 @@ const state: EditorState = {
   isLoading: false,
   isUploading: false,
   isDeleting: false,
+  isMoving: false,
   slugManuallyEdited: false,
   viewMode: "split",
   previewTimer: null,
@@ -131,6 +133,36 @@ function transliterateToSlug(input: string): string {
 function getDeleteDialog(root?: HTMLElement | null): HTMLDialogElement | null {
   const host = root ?? getRoot()
   return host?.querySelector<HTMLDialogElement>("[data-scbc-delete-dialog]") ?? null
+}
+
+function getMoveDialog(root?: HTMLElement | null): HTMLDialogElement | null {
+  const host = root ?? getRoot()
+  return host?.querySelector<HTMLDialogElement>("[data-scbc-move-dialog]") ?? null
+}
+
+let fallbackContentIndexPromise: Promise<Record<string, ContentDetails>> | null = null
+
+async function getPublicContentIndex(): Promise<Record<string, ContentDetails>> {
+  // Quartz defines `const fetchData = fetch(".../static/contentIndex.json")...` as a top-level lexical binding,
+  // NOT a property on globalThis/window. Access it directly first, with a cached direct fetch fallback.
+  try {
+    if (typeof fetchData !== "undefined" && fetchData) {
+      const data = (await fetchData) as Record<string, ContentDetails> | null
+      if (data && typeof data === "object" && Object.keys(data).length > 0) {
+        return data
+      }
+    }
+  } catch {
+    // fall through to direct fetch
+  }
+
+  if (!fallbackContentIndexPromise) {
+    const url = `${getSiteRootPath()}static/contentIndex.json`
+    fallbackContentIndexPromise = fetch(url)
+      .then((res) => (res.ok ? (res.json() as Promise<Record<string, ContentDetails>>) : {}))
+      .catch(() => ({}))
+  }
+  return fallbackContentIndexPromise
 }
 
 function isProtectedRootSlug(slug: string, group: string): boolean {
@@ -642,6 +674,7 @@ function updateActionBar() {
   const editBtn = root.querySelector<HTMLButtonElement>("[data-scbc-edit]")
   const newBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new]")
   const newSectionBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new-section]")
+  const moveBtn = root.querySelector<HTMLButtonElement>("[data-scbc-move]")
   const deleteBtn = root.querySelector<HTMLButtonElement>("[data-scbc-delete]")
   if (!bar) return
 
@@ -655,7 +688,7 @@ function updateActionBar() {
   const editableGroups = auth.getEditableGroups()
   const canEditCurrent = Boolean(ctx.group && auth.canEdit(ctx.group))
   const canCreateNew = editableGroups.length > 0
-  const canDeleteCurrent = canEditCurrent && !isProtectedRootSlug(ctx.slug, ctx.group)
+  const canMutateCurrent = canEditCurrent && !isProtectedRootSlug(ctx.slug, ctx.group)
 
   const showGroupBadge = ctx.isPrivate && Boolean(ctx.group)
   if (badge && badgeLabel) {
@@ -668,7 +701,8 @@ function updateActionBar() {
   if (editBtn) editBtn.hidden = !canEditCurrent
   if (newBtn) newBtn.hidden = !canCreateNew
   if (newSectionBtn) newSectionBtn.hidden = !canCreateNew
-  if (deleteBtn) deleteBtn.hidden = !canDeleteCurrent
+  if (moveBtn) moveBtn.hidden = !canMutateCurrent
+  if (deleteBtn) deleteBtn.hidden = !canMutateCurrent
   if (actionsWrap) actionsWrap.hidden = !canEditCurrent && !canCreateNew
 
   bar.hidden = !showGroupBadge && !canEditCurrent && !canCreateNew
@@ -938,18 +972,25 @@ async function collectSectionsForGroup(group: string): Promise<{ path: string; l
 
   if (group === "public") {
     try {
-      const globalFetchData = (
-        globalThis as unknown as { fetchData?: Promise<Record<string, ContentDetails>> }
-      ).fetchData
-      if (globalFetchData) {
-        const index = await globalFetchData
-        for (const [slug, details] of Object.entries(index || {})) {
-          registerSlug(slug, details?.title)
-        }
+      const index = await getPublicContentIndex()
+      for (const [slug, details] of Object.entries(index || {})) {
+        registerSlug(slug, details?.title)
       }
     } catch {
-      // ignore fetchData failure
+      // ignore contentIndex failure
     }
+
+    // Fallback: also inspect rendered static Explorer folders in DOM
+    document
+      .querySelectorAll<HTMLElement>(".explorer-content .folder-container[data-folderpath]")
+      .forEach((el) => {
+        const rawPath = normalizeSlug(el.dataset.folderpath || "")
+        if (!rawPath || rawPath.startsWith("scbc-private/")) return
+        const titleText = el.querySelector<HTMLElement>(".folder-title")?.textContent?.trim() || ""
+        if (!sections.has(rawPath)) {
+          sections.set(rawPath, titleText ? `${rawPath} — ${titleText}` : rawPath)
+        }
+      })
   }
 
   const cached = window.scbcAuth?.getAllCachedArticles?.() ?? []
@@ -1007,6 +1048,9 @@ async function populateParentSelect(
     select.value = items[0].path
   }
   updateSlugHint(dialog)
+  if (!state.isDirty) {
+    state.initialSnapshot = buildSnapshot(dialog)
+  }
 }
 
 function composeTargetSlug(dialog: HTMLDialogElement): { ok: boolean; slug: string; error?: string } {
@@ -1023,7 +1067,7 @@ function composeTargetSlug(dialog: HTMLDialogElement): { ok: boolean; slug: stri
   let composed = check.normalized
   if (state.mode !== "edit") {
     const parent = normalizeSlug(v.parent)
-    if (parent && !composed.startsWith(`${parent}/`) && !composed.includes("/")) {
+    if (parent && !composed.startsWith(`${parent}/`)) {
       composed = `${parent}/${composed}`
     }
     if (v.group !== "public" && !composed.startsWith(`${v.group}/`)) {
@@ -1770,6 +1814,277 @@ async function handleConfirmDelete(dlg: HTMLDialogElement) {
   }
 }
 
+/* ==========================================================================
+   Article Move / Rename Modal (POST /api/articles/move)
+   ========================================================================== */
+
+let moveSourceContext: { group: string; slug: string } = { group: "public", slug: "" }
+
+function setMoveError(dlg: HTMLDialogElement, msg: string | null) {
+  const box = dlg.querySelector<HTMLElement>("[data-scbc-move-error]")
+  const txt = dlg.querySelector<HTMLElement>("[data-scbc-move-error-text]")
+  if (!box || !txt) return
+  if (!msg) {
+    box.hidden = true
+    txt.textContent = ""
+  } else {
+    txt.textContent = msg
+    box.hidden = false
+  }
+}
+
+function populateMoveGroupSelect(dlg: HTMLDialogElement, selectedGroup: string) {
+  const select = dlg.querySelector<HTMLSelectElement>("[data-scbc-move-group]")
+  if (!select) return
+
+  const editable = window.scbcAuth?.getEditableGroups?.() ?? []
+  const groups = new Set<string>(editable)
+  if (selectedGroup) groups.add(selectedGroup)
+
+  const sorted = [...groups].sort((a, b) => {
+    if (a === "public") return -1
+    if (b === "public") return 1
+    return getGroupDisplayName(a).localeCompare(getGroupDisplayName(b), "ru")
+  })
+
+  select.textContent = ""
+  for (const gid of sorted) {
+    const opt = document.createElement("option")
+    opt.value = gid
+    opt.textContent =
+      gid === "public" ? `${getGroupDisplayName(gid)} (public)` : `🔒 ${getGroupDisplayName(gid)} (${gid})`
+    if (gid === selectedGroup) opt.selected = true
+    select.appendChild(opt)
+  }
+}
+
+async function populateMoveParentSelect(
+  dlg: HTMLDialogElement,
+  group: string,
+  preferredParent: string,
+) {
+  const select = dlg.querySelector<HTMLSelectElement>("[data-scbc-move-parent]")
+  if (!select) return
+
+  const items = await collectSectionsForGroup(group)
+  select.textContent = ""
+  for (const item of items) {
+    const opt = document.createElement("option")
+    opt.value = item.path
+    opt.textContent = item.label
+    select.appendChild(opt)
+  }
+
+  const prefClean = normalizeSlug(preferredParent)
+  if (items.some((it) => it.path === prefClean)) {
+    select.value = prefClean
+  } else if (group !== "public" && items.some((it) => it.path === group)) {
+    select.value = group
+  } else if (items.length > 0) {
+    select.value = items[0].path
+  }
+  updateMovePreview(dlg)
+}
+
+function composeMoveTarget(dlg: HTMLDialogElement): {
+  ok: boolean
+  toGroup: string
+  toSlug: string
+  error?: string
+} {
+  const groupEl = dlg.querySelector<HTMLSelectElement>("[data-scbc-move-group]")
+  const parentEl = dlg.querySelector<HTMLSelectElement>("[data-scbc-move-parent]")
+  const slugEl = dlg.querySelector<HTMLInputElement>("[data-scbc-move-slug]")
+
+  const toGroup = (groupEl?.value || moveSourceContext.group || "public").trim()
+  const parent = normalizeSlug(parentEl?.value || "")
+  const rawSlug = (slugEl?.value || "").trim()
+
+  if (!rawSlug) {
+    return { ok: false, toGroup, toSlug: "", error: "Укажите имя файла (slug) латиницей." }
+  }
+  const check = validateSlugInput(rawSlug)
+  if (!check.ok) {
+    return { ok: false, toGroup, toSlug: "", error: check.error || "Некорректный slug." }
+  }
+
+  let composed = check.normalized
+  if (parent && !composed.startsWith(`${parent}/`)) {
+    composed = `${parent}/${composed}`
+  }
+  if (toGroup !== "public" && !composed.startsWith(`${toGroup}/`)) {
+    composed = `${toGroup}/${composed}`
+  }
+
+  if (toGroup === moveSourceContext.group && composed === normalizeSlug(moveSourceContext.slug)) {
+    return { ok: false, toGroup, toSlug: composed, error: "Новый путь совпадает с текущим." }
+  }
+
+  if (isProtectedRootSlug(composed, toGroup)) {
+    return { ok: false, toGroup, toSlug: composed, error: "Нельзя перезаписать корневую страницу." }
+  }
+
+  return { ok: true, toGroup, toSlug: composed }
+}
+
+function updateMovePreview(dlg: HTMLDialogElement) {
+  const previewEl = dlg.querySelector<HTMLElement>("[data-scbc-move-preview]")
+  const slugEl = dlg.querySelector<HTMLInputElement>("[data-scbc-move-slug]")
+  const confirmBtn = dlg.querySelector<HTMLButtonElement>("[data-scbc-move-confirm]")
+  if (!previewEl) return
+
+  const target = composeMoveTarget(dlg)
+  if (!target.ok) {
+    previewEl.textContent = target.error || "Некорректный путь"
+    previewEl.classList.add("is-invalid")
+    slugEl?.classList.toggle("is-invalid", Boolean(slugEl.value.trim()) && target.toSlug === "")
+    if (confirmBtn && !state.isMoving) confirmBtn.disabled = true
+  } else {
+    previewEl.textContent = `${target.toGroup} / ${target.toSlug}.md`
+    previewEl.classList.remove("is-invalid")
+    slugEl?.classList.remove("is-invalid")
+    if (confirmBtn && !state.isMoving) confirmBtn.disabled = false
+  }
+}
+
+function splitSlugForMove(slug: string, group: string): { parent: string; leaf: string } {
+  const clean = normalizeSlug(slug)
+  const parts = clean.split("/")
+  if (parts.length <= 1) {
+    return { parent: group === "public" ? "" : group, leaf: clean }
+  }
+  if (parts[parts.length - 1] === "index" && parts.length >= 2) {
+    // Empty section index (e.g. shows/old-sub/index -> parent "shows", leaf "old-sub/index")
+    const parentParts = parts.slice(0, -2)
+    return {
+      parent: parentParts.join("/") || (group === "public" ? "" : group),
+      leaf: parts.slice(-2).join("/"),
+    }
+  }
+  return {
+    parent: parts.slice(0, -1).join("/"),
+    leaf: parts[parts.length - 1],
+  }
+}
+
+function openMoveModal() {
+  const auth = window.scbcAuth
+  const dlg = getMoveDialog()
+  if (!auth || !dlg) return
+
+  const ctx = auth.getCurrentArticleContext()
+  if (!auth.canEdit(ctx.group) || isProtectedRootSlug(ctx.slug, ctx.group)) return
+
+  moveSourceContext = { group: ctx.group, slug: normalizeSlug(ctx.slug) }
+
+  const fromEl = dlg.querySelector<HTMLElement>("[data-scbc-move-from]")
+  const slugEl = dlg.querySelector<HTMLInputElement>("[data-scbc-move-slug]")
+  const reasonEl = dlg.querySelector<HTMLInputElement>("[data-scbc-move-reason]")
+  const confirmBtn = dlg.querySelector<HTMLButtonElement>("[data-scbc-move-confirm]")
+
+  if (fromEl) {
+    fromEl.textContent = `${ctx.group} / ${moveSourceContext.slug}.md`
+  }
+
+  const { parent, leaf } = splitSlugForMove(moveSourceContext.slug, ctx.group)
+  if (slugEl) slugEl.value = leaf
+  if (reasonEl) reasonEl.value = ""
+  if (confirmBtn) {
+    confirmBtn.textContent = "Переместить"
+  }
+
+  populateMoveGroupSelect(dlg, ctx.group)
+  setMoveError(dlg, null)
+  void populateMoveParentSelect(dlg, ctx.group, parent)
+  updateMovePreview(dlg)
+
+  if (!dlg.open) dlg.showModal()
+  dlg.querySelector<HTMLSelectElement>("[data-scbc-move-parent]")?.focus()
+}
+
+async function handleConfirmMove(dlg: HTMLDialogElement) {
+  const auth = window.scbcAuth
+  if (!auth || state.isMoving) return
+
+  const target = composeMoveTarget(dlg)
+  if (!target.ok) {
+    setMoveError(dlg, target.error || "Проверьте новый путь статьи.")
+    return
+  }
+
+  const reasonEl = dlg.querySelector<HTMLInputElement>("[data-scbc-move-reason]")
+  const confirmBtn = dlg.querySelector<HTMLButtonElement>("[data-scbc-move-confirm]")
+
+  state.isMoving = true
+  setMoveError(dlg, null)
+  if (confirmBtn) {
+    confirmBtn.disabled = true
+    confirmBtn.textContent = "Перемещение…"
+  }
+
+  try {
+    const res = await auth.authFetch("/api/articles/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from_group: moveSourceContext.group,
+        from_slug: moveSourceContext.slug,
+        to_group: target.toGroup,
+        to_slug: target.toSlug,
+        commit_message: reasonEl?.value.trim() || "",
+      }),
+    })
+
+    if (!res.ok) {
+      const errMsg = await extractErrorMessage(res, "Не удалось переместить статью.")
+      setMoveError(dlg, errMsg)
+      return
+    }
+
+    const data = (await res.json()) as Record<string, unknown>
+    const fromGroup = typeof data.from_group === "string" ? data.from_group : moveSourceContext.group
+    const fromSlug = typeof data.from_slug === "string" ? data.from_slug : moveSourceContext.slug
+    const toGroup = typeof data.to_group === "string" ? data.to_group : target.toGroup
+    const toSlug = typeof data.to_slug === "string" ? data.to_slug : target.toSlug
+    const newEtag = typeof data.etag === "string" ? data.etag : undefined
+    const commitSha = typeof data.commit_sha === "string" ? data.commit_sha.trim() : ""
+
+    const artRaw = (data.article && typeof data.article === "object"
+      ? data.article
+      : null) as Record<string, unknown> | null
+
+    const movedArticle: ScbcArticleCacheItem = {
+      slug: toSlug,
+      group: toGroup,
+      title: (typeof artRaw?.title === "string" && artRaw.title) || toSlug,
+      tags: Array.isArray(artRaw?.tags) ? artRaw.tags.map(String) : [],
+      markdown: typeof artRaw?.markdown === "string" ? artRaw.markdown : "",
+      html: typeof artRaw?.html === "string" ? artRaw.html : "",
+      updated_at:
+        typeof artRaw?.updated_at === "string" ? artRaw.updated_at : new Date().toISOString(),
+    }
+
+    auth.removeCachedArticle(fromSlug, fromGroup, newEtag)
+    auth.upsertCachedArticle(movedArticle, newEtag)
+
+    dlg.close("moved")
+
+    const shortSha = commitSha ? commitSha.slice(0, 7) : ""
+    showToast(shortSha ? `Перемещено → ${toSlug} · ${shortSha}` : `Перемещено → ${toSlug}`)
+
+    // Render moved article immediately from cache (works for both private and newly-moved public pages before rebuild)
+    auth.renderPrivatePage(toSlug)
+  } catch {
+    setMoveError(dlg, "Сетевая ошибка при перемещении статьи.")
+  } finally {
+    state.isMoving = false
+    if (confirmBtn) {
+      confirmBtn.textContent = "Переместить"
+    }
+    updateMovePreview(dlg)
+  }
+}
+
 function handleToolbarCommand(dialog: HTMLDialogElement, cmd: string, triggerBtn?: HTMLElement) {
   const textarea = dialog.querySelector<HTMLTextAreaElement>("[data-scbc-textarea]")
   if (!textarea) return
@@ -1864,11 +2179,9 @@ function closePickers(dialog: HTMLDialogElement) {
 async function loadWikilinkOptions(): Promise<WikilinkOption[]> {
   const bySlug = new Map<string, WikilinkOption>()
 
-  // 1. Public pages from Quartz contentIndex (fetchData)
+  // 1. Public pages from Quartz contentIndex (fetchData / static JSON fallback)
   try {
-    const globalFetch = (globalThis as unknown as { fetchData?: Promise<Record<string, ContentDetails>> })
-      .fetchData
-    const indexData = globalFetch ? await globalFetch : null
+    const indexData = await getPublicContentIndex()
     if (indexData && typeof indexData === "object") {
       for (const [slug, details] of Object.entries(indexData)) {
         const clean = normalizeSlug(slug)
@@ -2137,8 +2450,10 @@ function bindEditorDom() {
   const editBtn = root.querySelector<HTMLButtonElement>("[data-scbc-edit]")
   const newBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new]")
   const newSectionBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new-section]")
+  const moveBtn = root.querySelector<HTMLButtonElement>("[data-scbc-move]")
   const deleteBtn = root.querySelector<HTMLButtonElement>("[data-scbc-delete]")
   const dialog = getDialog(root)
+  const moveDialog = getMoveDialog(root)
   const deleteDialog = getDeleteDialog(root)
 
   if (editBtn) {
@@ -2159,10 +2474,64 @@ function bindEditorDom() {
     window.addCleanup(() => newSectionBtn.removeEventListener("click", onNewSection))
   }
 
+  if (moveBtn) {
+    const onMove = () => openMoveModal()
+    moveBtn.addEventListener("click", onMove)
+    window.addCleanup(() => moveBtn.removeEventListener("click", onMove))
+  }
+
   if (deleteBtn) {
     const onDelete = () => openDeleteModal()
     deleteBtn.addEventListener("click", onDelete)
     window.addCleanup(() => deleteBtn.removeEventListener("click", onDelete))
+  }
+
+  if (moveDialog) {
+    const mvClose = moveDialog.querySelector<HTMLButtonElement>("[data-scbc-move-close]")
+    const mvCancel = moveDialog.querySelector<HTMLButtonElement>("[data-scbc-move-cancel]")
+    const mvConfirm = moveDialog.querySelector<HTMLButtonElement>("[data-scbc-move-confirm]")
+    const mvGroup = moveDialog.querySelector<HTMLSelectElement>("[data-scbc-move-group]")
+    const mvParent = moveDialog.querySelector<HTMLSelectElement>("[data-scbc-move-parent]")
+    const mvSlug = moveDialog.querySelector<HTMLInputElement>("[data-scbc-move-slug]")
+    const mvReason = moveDialog.querySelector<HTMLInputElement>("[data-scbc-move-reason]")
+
+    const onMvClose = () => {
+      if (!state.isMoving) moveDialog.close("cancel")
+    }
+    const onMvConfirm = () => void handleConfirmMove(moveDialog)
+    const onMvGroupChange = () => {
+      if (!mvGroup) return
+      setMoveError(moveDialog, null)
+      void populateMoveParentSelect(moveDialog, mvGroup.value, mvGroup.value === "public" ? "" : mvGroup.value)
+    }
+    const onMvInput = () => {
+      setMoveError(moveDialog, null)
+      updateMovePreview(moveDialog)
+    }
+    const onMvKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Enter" && (evt.target === mvSlug || evt.target === mvReason)) {
+        evt.preventDefault()
+        void handleConfirmMove(moveDialog)
+      }
+    }
+
+    mvClose?.addEventListener("click", onMvClose)
+    mvCancel?.addEventListener("click", onMvClose)
+    mvConfirm?.addEventListener("click", onMvConfirm)
+    mvGroup?.addEventListener("change", onMvGroupChange)
+    mvParent?.addEventListener("change", onMvInput)
+    mvSlug?.addEventListener("input", onMvInput)
+    moveDialog.addEventListener("keydown", onMvKeyDown)
+
+    window.addCleanup(() => {
+      mvClose?.removeEventListener("click", onMvClose)
+      mvCancel?.removeEventListener("click", onMvClose)
+      mvConfirm?.removeEventListener("click", onMvConfirm)
+      mvGroup?.removeEventListener("change", onMvGroupChange)
+      mvParent?.removeEventListener("change", onMvInput)
+      mvSlug?.removeEventListener("input", onMvInput)
+      moveDialog.removeEventListener("keydown", onMvKeyDown)
+    })
   }
 
   if (deleteDialog) {

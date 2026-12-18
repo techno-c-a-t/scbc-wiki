@@ -87,6 +87,26 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
 
           <button
             type="button"
+            class="scbc-btn scbc-btn--move"
+            data-scbc-move
+            hidden
+          >
+            <svg
+              class="scbc-pixel-icon"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="currentColor"
+              aria-hidden="true"
+              shape-rendering="crispEdges"
+            >
+              <path d="M2 7h8V4l4 4-4 4V9H2V7z" />
+            </svg>
+            <span>Переместить</span>
+          </button>
+
+          <button
+            type="button"
             class="scbc-btn scbc-btn--danger-outline"
             data-scbc-delete
             hidden
@@ -630,6 +650,88 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
             </button>
             <button type="button" class="scbc-btn scbc-btn--danger" data-scbc-delete-confirm>
               Удалить
+            </button>
+          </div>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> Move / Rename Article Modal */}
+      <dialog
+        class="scbc-move-dialog"
+        data-scbc-move-dialog
+        aria-labelledby="scbc-move-modal-title"
+      >
+        <div class="scbc-delete-shell">
+          <div class="scbc-delete-header">
+            <h2 id="scbc-move-modal-title" class="scbc-delete-heading">
+              Переместить статью
+            </h2>
+            <button
+              type="button"
+              class="scbc-icon-btn"
+              data-scbc-move-close
+              aria-label="Закрыть окно перемещения"
+            >
+              ×
+            </button>
+          </div>
+          <div class="scbc-delete-body">
+            <div class="scbc-field">
+              <span class="scbc-field-label">Текущий путь</span>
+              <div class="scbc-delete-target" data-scbc-move-from></div>
+            </div>
+
+            <label class="scbc-field">
+              <span class="scbc-field-label">Группа назначения</span>
+              <select class="scbc-select" data-scbc-move-group></select>
+            </label>
+
+            <label class="scbc-field">
+              <span class="scbc-field-label">Новый раздел / папка</span>
+              <select class="scbc-select" data-scbc-move-parent></select>
+            </label>
+
+            <label class="scbc-field">
+              <span class="scbc-field-label">
+                Имя файла (slug)
+                <span class="scbc-field-hint">ASCII: a-z, 0-9, -, _</span>
+              </span>
+              <input
+                type="text"
+                class="scbc-input scbc-input--mono"
+                data-scbc-move-slug
+                placeholder="article-slug"
+                autocomplete="off"
+                spellcheck={false}
+              />
+            </label>
+
+            <div class="scbc-field">
+              <span class="scbc-field-label">Итоговый путь</span>
+              <div class="scbc-move-preview" data-scbc-move-preview></div>
+            </div>
+
+            <label class="scbc-field">
+              <span class="scbc-field-label">Комментарий (необязательно)</span>
+              <input
+                type="text"
+                class="scbc-input"
+                data-scbc-move-reason
+                placeholder="Например: перенос в раздел О сообществе"
+                autocomplete="off"
+              />
+            </label>
+
+            <div class="scbc-editor-alert" role="alert" data-scbc-move-error hidden>
+              <span class="scbc-alert-text" data-scbc-move-error-text></span>
+            </div>
+          </div>
+          <div class="scbc-delete-footer">
+            <button type="button" class="scbc-btn scbc-btn--ghost" data-scbc-move-cancel>
+              Отмена
+            </button>
+            <button type="button" class="scbc-btn scbc-btn--primary" data-scbc-move-confirm>
+              Переместить
             </button>
           </div>
         </div>

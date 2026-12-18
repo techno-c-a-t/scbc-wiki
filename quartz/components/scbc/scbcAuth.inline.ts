@@ -775,7 +775,27 @@ function createPrivateFolderElement(
     link.dataset.scbcPrivateSlug = article.slug
     link.dataset.scbcPrivateGroup = article.group
     link.dataset.routerIgnore = ""
+    link.title = article.slug
     link.textContent = article.title
+    if (groupId === "_pending_public") {
+      const norm = normalizeSlug(article.slug)
+      const parts = norm.split("/")
+      const folder =
+        parts.length > 1
+          ? parts[parts.length - 1] === "index"
+            ? parts.slice(0, -1).join("/")
+            : parts.slice(0, -1).join("/")
+          : ""
+      if (folder) {
+        const hint = document.createElement("span")
+        hint.style.opacity = "0.62"
+        hint.style.fontFamily = "var(--codeFont)"
+        hint.style.fontSize = "0.72em"
+        hint.style.marginInlineStart = "0.35rem"
+        hint.textContent = `(${folder}/)`
+        link.appendChild(hint)
+      }
+    }
     if (normalizeSlug(article.slug) === activePrivateSlug) {
       link.classList.add("active")
     }
@@ -901,13 +921,17 @@ function injectPrivateExplorer() {
 function scheduleExplorerInjection() {
   injectPrivateExplorer()
   // Also re-ensure after Quartz Explorer's async fetchData completes
-  const globalFetchData = (globalThis as unknown as { fetchData?: Promise<unknown> }).fetchData
-  if (globalFetchData && typeof globalFetchData.then === "function") {
-    globalFetchData
-      .catch(() => null)
-      .then(() => {
-        window.setTimeout(() => injectPrivateExplorer(), 0)
-      })
+  // Note: Quartz declares `const fetchData = ...` as a top-level lexical binding (not on globalThis).
+  try {
+    if (typeof fetchData !== "undefined" && fetchData && typeof fetchData.then === "function") {
+      fetchData
+        .catch(() => null)
+        .then(() => {
+          window.setTimeout(() => injectPrivateExplorer(), 0)
+        })
+    }
+  } catch {
+    // ignore if fetchData is unavailable
   }
 }
 

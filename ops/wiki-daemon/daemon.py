@@ -1202,6 +1202,248 @@ class WikiDaemonApp:
             "etag": etag,
         }
 
+    def move_article(self, user: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        from_group = str(data.get("from_group") or data.get("group") or "").strip()
+        to_group = str(data.get("to_group") or from_group).strip()
+        if not from_group or not to_group:
+            raise APIError(400, "Fields 'from_group' and 'to_group' are required")
+
+        with self._db_lock, self._connect() as conn:
+            self._require_group_exists(conn, from_group)
+            if to_group != from_group:
+                self._require_group_exists(conn, to_group)
+
+        self._require_role(user, from_group, {"editor", "admin"})
+        self._require_role(user, to_group, {"editor", "admin"})
+
+        ok_from, norm_from = validate_slug(str(data.get("from_slug") or data.get("slug") or ""))
+        if not ok_from:
+            raise APIError(400, f"Invalid source slug: {norm_from}")
+
+        ok_to, norm_to = validate_slug(str(data.get("to_slug") or ""))
+        if not ok_to:
+            raise APIError(400, f"Invalid target slug: {norm_to}")
+
+        if to_group != "public" and not norm_to.startswith(f"{to_group}/"):
+            norm_to = f"{to_group}/{norm_to}"
+
+        # Protect root pages on source & target
+        if from_group == "public" and norm_from == "index":
+            raise APIError(400, "Главную страницу вики переместить нельзя")
+        if from_group != "public" and norm_from in {from_group, f"{from_group}/index", "index"}:
+            raise APIError(400, "Корневую страницу приватной группы переместить нельзя")
+        if to_group == "public" and norm_to == "index":
+            raise APIError(400, "Нельзя перезаписать главную страницу вики")
+        if to_group != "public" and norm_to in {to_group, f"{to_group}/index", "index"}:
+            raise APIError(400, "Нельзя перезаписать корневую страницу приватной группы")
+
+        from_repo_dir = self._repo_dir_for_group(from_group)
+        if not from_repo_dir.exists():
+            raise APIError(404, f"Repository for group '{from_group}' does not exist")
+        from_repo_root = from_repo_dir.resolve()
+
+        to_repo_dir = self._repo_dir_for_group(to_group)
+        if to_group != "public":
+            self._init_private_repo(to_group)
+        else:
+            to_repo_dir.mkdir(parents=True, exist_ok=True)
+        to_repo_root = to_repo_dir.resolve()
+
+        commit_message = str(data.get("commit_message") or "").strip()
+        username = user["username"]
+        author = f"{username} <{username}@scbc.local>"
+
+        commit_sha: str | None = None
+        pushed = False
+        push_error: str | None = None
+
+        with self._git_lock:
+            if from_group == "public":
+                self._git_pull_public_if_enabled(from_repo_root)
+            elif to_group == "public":
+                self._git_pull_public_if_enabled(to_repo_root)
+
+            src_path, resolved_from = self._resolve_article_file(from_repo_root, norm_from, from_group)
+
+            # Re-check root protection after resolving folder/index.md
+            if from_group == "public" and resolved_from == "index":
+                raise APIError(400, "Главную страницу вики переместить нельзя")
+            if from_group != "public" and resolved_from == f"{from_group}/index":
+                raise APIError(400, "Корневую страницу приватной группы переместить нельзя")
+
+            # Preserve section index.md suffix if moving an empty section index without explicit /index?
+            # Reject non-empty sections cleanly
+            if src_path.name == "index.md" and src_path.parent != from_repo_root:
+                other_md = [
+                    p
+                    for p in src_path.parent.rglob("*.md")
+                    if p.resolve() != src_path.resolve() and ".git" not in p.parts
+                ]
+                if other_md:
+                    raise APIError(
+                        409,
+                        f"Раздел не пуст (внутри ещё {len(other_md)} ст.) — сначала переместите или удалите вложенные статьи",
+                    )
+
+            if from_group == to_group and resolved_from == norm_to:
+                raise APIError(400, "Новый путь совпадает с текущим")
+
+            maybe_target_dir = (to_repo_root / norm_to).resolve()
+            if not maybe_target_dir.is_relative_to(to_repo_root):
+                raise APIError(400, "Path traversal is not allowed")
+            if maybe_target_dir.is_dir():
+                raise APIError(409, f"Путь «{norm_to}» уже занят существующим разделом (папкой)")
+
+            dst_path = (to_repo_root / f"{norm_to}.md").resolve()
+            if not dst_path.is_relative_to(to_repo_root):
+                raise APIError(400, "Path traversal is not allowed")
+            if dst_path.exists():
+                raise APIError(409, f"Статья «{norm_to}» уже существует в группе «{to_group}»")
+
+            # Prevent creating a file inside a path where a parent segment is already a .md file
+            dst_index_conflict = (to_repo_root / norm_to / "index.md").resolve()
+            if dst_index_conflict.is_relative_to(to_repo_root) and dst_index_conflict.exists():
+                raise APIError(409, f"Раздел «{norm_to}» уже существует")
+
+            raw_source = src_path.read_text(encoding="utf-8")
+            meta, body = md_render.parse_frontmatter(raw_source)
+            title = meta.get("title") or norm_to.rsplit("/", 1)[-1]
+            tags = meta.get("tags") or []
+
+            if from_group != to_group:
+                final_markdown = md_render.serialize_markdown(
+                    title=title,
+                    body=body,
+                    tags=tags,
+                    group=to_group if to_group != "public" else None,
+                )
+            else:
+                final_markdown = raw_source
+
+            old_rel = src_path.relative_to(from_repo_root).as_posix()
+            new_rel = dst_path.relative_to(to_repo_root).as_posix()
+            msg = commit_message or (
+                f"wiki({to_group}): move {resolved_from} -> {norm_to}"
+                if from_group == to_group
+                else f"wiki({from_group}->{to_group}): move {resolved_from} -> {norm_to}"
+            )
+
+            if from_group == to_group:
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src_path, dst_path)
+                # Prune empty source parent dirs up to from_repo_root
+                parent = src_path.parent
+                while parent != from_repo_root and parent.is_relative_to(from_repo_root):
+                    try:
+                        parent.rmdir()
+                        parent = parent.parent
+                    except OSError:
+                        break
+
+                if (from_repo_root / ".git").exists():
+                    self._run_git(from_repo_root, ["add", "-A", "--", old_rel, new_rel])
+                    status = self._run_git(
+                        from_repo_root, ["status", "--porcelain", "--", old_rel, new_rel]
+                    ).stdout.strip()
+                    if status:
+                        self._run_git(
+                            from_repo_root,
+                            ["commit", f"--author={author}", "-m", msg, "--", old_rel, new_rel],
+                        )
+                    rev = self._run_git(from_repo_root, ["rev-parse", "HEAD"], check=False)
+                    if rev.returncode == 0:
+                        commit_sha = rev.stdout.strip()
+                    if from_group == "public":
+                        pushed, push_error = self._git_push_public_if_enabled(from_repo_root)
+            else:
+                # Cross-group move: write to destination repo first, then remove from source repo
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                dst_path.write_text(final_markdown, encoding="utf-8")
+                if (to_repo_root / ".git").exists():
+                    self._run_git(to_repo_root, ["add", "--", new_rel])
+                    st_to = self._run_git(
+                        to_repo_root, ["status", "--porcelain", "--", new_rel]
+                    ).stdout.strip()
+                    if st_to:
+                        self._run_git(
+                            to_repo_root,
+                            ["commit", f"--author={author}", "-m", msg, "--", new_rel],
+                        )
+                    rev = self._run_git(to_repo_root, ["rev-parse", "HEAD"], check=False)
+                    if rev.returncode == 0:
+                        commit_sha = rev.stdout.strip()
+                    if to_group == "public":
+                        pushed, push_error = self._git_push_public_if_enabled(to_repo_root)
+
+                if src_path.exists():
+                    src_path.unlink()
+                parent = src_path.parent
+                while parent != from_repo_root and parent.is_relative_to(from_repo_root):
+                    try:
+                        parent.rmdir()
+                        parent = parent.parent
+                    except OSError:
+                        break
+                if (from_repo_root / ".git").exists():
+                    self._run_git(from_repo_root, ["add", "-A", "--", old_rel])
+                    st_from = self._run_git(
+                        from_repo_root, ["status", "--porcelain", "--", old_rel]
+                    ).stdout.strip()
+                    if st_from:
+                        self._run_git(
+                            from_repo_root,
+                            ["commit", f"--author={author}", "-m", msg, "--", old_rel],
+                        )
+                    if from_group == "public":
+                        p_ok, p_err = self._git_push_public_if_enabled(from_repo_root)
+                        pushed = pushed or p_ok
+                        push_error = push_error or p_err
+
+        html_out = md_render.render_markdown(final_markdown)
+        updated_at = now_iso()
+
+        if from_group == "public":
+            self._remove_public_override(resolved_from)
+            self._mark_public_deleted(resolved_from)
+
+        if to_group == "public":
+            self._unmark_public_deleted(norm_to)
+            self._save_public_override(
+                norm_to,
+                {
+                    "slug": norm_to,
+                    "group": "public",
+                    "title": title,
+                    "tags": tags,
+                    "markdown": final_markdown,
+                    "html": html_out,
+                    "updated_at": updated_at,
+                    "commit_sha": commit_sha,
+                },
+            )
+
+        etag, _, _ = self._compute_sync_payload(user)
+        return {
+            "ok": True,
+            "from_group": from_group,
+            "from_slug": resolved_from,
+            "to_group": to_group,
+            "to_slug": norm_to,
+            "article": {
+                "slug": norm_to,
+                "group": to_group,
+                "title": title,
+                "tags": tags,
+                "markdown": final_markdown,
+                "html": html_out,
+                "updated_at": updated_at,
+            },
+            "commit_sha": commit_sha,
+            "pushed": pushed,
+            "push_error": push_error,
+            "etag": etag,
+        }
+
     # ------------------------------------------------------------------
     # Image Assets Upload & Serving
     # ------------------------------------------------------------------
@@ -1926,6 +2168,13 @@ def make_handler(app: WikiDaemonApp) -> type[BaseHTTPRequestHandler]:
                     user = app.authenticate_access_token(self.headers.get("Authorization"))
                     body = self._read_json_body()
                     result = app.delete_article(user, body)
+                    self._send_json(200, result)
+                    return
+
+                if path == "/api/articles/move":
+                    user = app.authenticate_access_token(self.headers.get("Authorization"))
+                    body = self._read_json_body()
+                    result = app.move_article(user, body)
                     self._send_json(200, result)
                     return
 

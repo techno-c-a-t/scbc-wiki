@@ -859,6 +859,143 @@ class TestWikiDaemonHTTP(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.read()[:3], b"\xff\xd8\xff")
 
+    def test_article_move_same_and_cross_group(self) -> None:
+        _, _, login = self._login("technocat", "test-admin-password")
+        tok = login["access_token"]
+
+        # Create a test article in public root
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/save",
+            {"slug": "draft-note", "group": "public", "title": "Черновик", "tags": ["note"], "body": "Текст черновика."},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue((self.public_repo / "draft-note.md").exists())
+
+        # Protected root pages cannot be moved
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/move",
+            {"from_group": "public", "from_slug": "index", "to_group": "public", "to_slug": "about/index"},
+            token=tok,
+        )
+        self.assertEqual(st, 400)
+
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/move",
+            {"from_group": "staff", "from_slug": "staff/index", "to_group": "staff", "to_slug": "staff/other"},
+            token=tok,
+        )
+        self.assertEqual(st, 400)
+
+        # Non-empty section index cannot be moved -> 409
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/move",
+            {"from_group": "public", "from_slug": "members/index", "to_group": "public", "to_slug": "people/index"},
+            token=tok,
+        )
+        self.assertEqual(st, 409)
+
+        # Moving onto existing article -> 409
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/move",
+            {"from_group": "public", "from_slug": "draft-note", "to_group": "public", "to_slug": "members/mr4eboba"},
+            token=tok,
+        )
+        self.assertEqual(st, 409)
+
+        # Same-group move: public root -> members/draft-note
+        st, _, mv = self._req(
+            "POST",
+            "/api/articles/move",
+            {
+                "from_group": "public",
+                "from_slug": "draft-note",
+                "to_group": "public",
+                "to_slug": "members/draft-note",
+                "commit_message": "Move draft into members",
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, mv)
+        self.assertTrue(mv["ok"])
+        self.assertEqual(mv["from_slug"], "draft-note")
+        self.assertEqual(mv["to_slug"], "members/draft-note")
+        self.assertEqual(mv["article"]["title"], "Черновик")
+        self.assertFalse((self.public_repo / "draft-note.md").exists())
+        self.assertTrue((self.public_repo / "members" / "draft-note.md").exists())
+
+        # Sync reflects old slug deleted and new slug in public_overrides
+        st, _, sync = self._req("GET", "/api/sync", token=tok)
+        self.assertEqual(st, 200)
+        self.assertIn("draft-note", sync["deleted_public_slugs"])
+        ov_slugs = {o["slug"] for o in sync["public_overrides"]}
+        self.assertIn("members/draft-note", ov_slugs)
+        self.assertNotIn("draft-note", ov_slugs)
+
+        # Cross-group move: public -> staff
+        st, _, mv2 = self._req(
+            "POST",
+            "/api/articles/move",
+            {
+                "from_group": "public",
+                "from_slug": "members/draft-note",
+                "to_group": "staff",
+                "to_slug": "internal-draft",
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, mv2)
+        self.assertEqual(mv2["to_group"], "staff")
+        self.assertEqual(mv2["to_slug"], "staff/internal-draft")
+        self.assertFalse((self.public_repo / "members" / "draft-note.md").exists())
+        staff_file = self.data_dir / "private-repos" / "staff" / "staff" / "internal-draft.md"
+        self.assertTrue(staff_file.exists())
+        self.assertIn("group: staff", staff_file.read_text(encoding="utf-8"))
+
+        # Cross-group move back: staff -> public
+        st, _, mv3 = self._req(
+            "POST",
+            "/api/articles/move",
+            {
+                "from_group": "staff",
+                "from_slug": "staff/internal-draft",
+                "to_group": "public",
+                "to_slug": "members/published-draft",
+            },
+            token=tok,
+        )
+        self.assertEqual(st, 200, mv3)
+        self.assertFalse(staff_file.exists())
+        pub_file = self.public_repo / "members" / "published-draft.md"
+        self.assertTrue(pub_file.exists())
+        self.assertNotIn("group: staff", pub_file.read_text(encoding="utf-8"))
+
+        # RBAC check: public-only editor cannot move to staff
+        self._req(
+            "POST",
+            "/api/groups/public/users",
+            {"username": "pubed", "password": "pw1234", "role": "editor"},
+            token=tok,
+        )
+        _, _, pubed_login = self._login("pubed", "pw1234")
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/move",
+            {
+                "from_group": "public",
+                "from_slug": "members/published-draft",
+                "to_group": "staff",
+                "to_slug": "staff/stolen",
+            },
+            token=pubed_login["access_token"],
+        )
+        self.assertEqual(st, 403)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
