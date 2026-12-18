@@ -24,17 +24,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout engine (scbc-wiki)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Checkout content (scbc-wiki-content)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: techno-c-a-t/scbc-wiki-content
           ref: main
           path: content
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -49,7 +49,7 @@ jobs:
         run: cp CNAME public/CNAME
 
       - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: public
 
@@ -62,4 +62,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
