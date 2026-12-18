@@ -33,6 +33,8 @@ export interface ScbcAuthBridge {
   getAllCachedArticles(): ScbcArticleCacheItem[]
   getCurrentArticleContext(): { slug: string; group: string; isPrivate: boolean }
   upsertCachedArticle(item: ScbcArticleCacheItem, newEtag?: string): void
+  removeCachedArticle(slug: string, group: string, newEtag?: string): void
+  getDeletedPublicSlugs(): string[]
   authFetch(path: string, init?: RequestInit): Promise<Response>
   renderPrivatePage(slug: string): void
   openLoginModal(): void
@@ -49,6 +51,7 @@ declare global {
 interface ScbcCachePayload {
   private_articles: ScbcArticleCacheItem[]
   public_overrides: ScbcArticleCacheItem[]
+  deleted_public_slugs?: string[]
   synced_at?: string
 }
 
@@ -379,6 +382,9 @@ function restoreFromStorage() {
               .map(normalizeArticleItem)
               .filter((x): x is ScbcArticleCacheItem => x !== null)
           : [],
+        deleted_public_slugs: Array.isArray(parsed.deleted_public_slugs)
+          ? parsed.deleted_public_slugs.filter((s): s is string => typeof s === "string")
+          : [],
         synced_at: typeof parsed.synced_at === "string" ? parsed.synced_at : undefined,
       }
     }
@@ -636,6 +642,9 @@ async function syncFromDaemon(forceNoEtag = false): Promise<boolean> {
       cache = {
         private_articles: privateArticles,
         public_overrides: publicOverrides,
+        deleted_public_slugs: Array.isArray(data.deleted_public_slugs)
+          ? data.deleted_public_slugs.filter((s: unknown): s is string => typeof s === "string")
+          : [],
         synced_at: new Date().toISOString(),
       }
       persistCache()
@@ -736,7 +745,8 @@ function createPrivateFolderElement(
   button.className = "folder-button"
   const span = document.createElement("span")
   span.className = "folder-title"
-  span.textContent = `🔒 ${groupDisplay}`
+  span.textContent =
+    groupId === "_pending_public" ? "✦ Новые страницы" : `🔒 ${groupDisplay}`
   button.appendChild(span)
   titleWrap.appendChild(button)
 
@@ -791,7 +801,47 @@ function createPrivateFolderElement(
 function injectPrivateExplorer() {
   removePrivateExplorerNodes()
 
-  if (!currentUser || cache.private_articles.length === 0) {
+  const explorerLists = document.querySelectorAll<HTMLUListElement>(
+    ".explorer-content > ul.explorer-ul",
+  )
+
+  // Hide static links for public slugs deleted via daemon before next static rebuild
+  const deletedSet = new Set(
+    (cache.deleted_public_slugs || []).map((s) => normalizeSlug(s)),
+  )
+  explorerLists.forEach((ul) => {
+    ul.querySelectorAll<HTMLAnchorElement>("a[data-for]").forEach((a) => {
+      const slug = normalizeSlug(a.dataset.for || "")
+      const li = a.closest("li")
+      if (!li) return
+      const isDel = deletedSet.has(slug) || deletedSet.has(`${slug}/index`)
+      li.hidden = isDel
+    })
+  })
+
+  if (!currentUser) {
+    return
+  }
+
+  // Collect newly created public_overrides that don't yet exist in the static Explorer DOM
+  const staticSlugs = new Set<string>()
+  explorerLists.forEach((ul) => {
+    ul.querySelectorAll<HTMLAnchorElement>("a[data-for]").forEach((a) => {
+      const s = normalizeSlug(a.dataset.for || "")
+      if (s) {
+        staticSlugs.add(s)
+        if (s.endsWith("/index")) staticSlugs.add(s.slice(0, -6))
+      }
+    })
+  })
+  const pendingPublic = cache.public_overrides.filter((item) => {
+    const s = normalizeSlug(item.slug)
+    if (!s || s === "index") return false
+    const stripped = s.endsWith("/index") ? s.slice(0, -6) : s
+    return !staticSlugs.has(s) && !staticSlugs.has(stripped) && !deletedSet.has(s)
+  })
+
+  if (cache.private_articles.length === 0 && pendingPublic.length === 0) {
     return
   }
 
@@ -811,23 +861,32 @@ function injectPrivateExplorer() {
   const activePrivateSlug = normalizeSlug(document.body.dataset.scbcPrivateSlug || "")
   const folderStates = getPrivateFolderStates()
 
-  const explorerLists = document.querySelectorAll<HTMLUListElement>(
-    ".explorer-content > ul.explorer-ul",
-  )
-
   explorerLists.forEach((ul) => {
     const fragment = document.createDocumentFragment()
 
-    const divider = document.createElement("li")
-    divider.className = "scbc-private-divider"
-    divider.dataset.scbcPrivateDivider = "true"
-    divider.textContent = "Приватные разделы"
-    fragment.appendChild(divider)
+    if (pendingPublic.length > 0) {
+      const divNew = document.createElement("li")
+      divNew.className = "scbc-private-divider"
+      divNew.dataset.scbcPrivateDivider = "true"
+      divNew.textContent = "Новые (до пересборки)"
+      fragment.appendChild(divNew)
+      fragment.appendChild(
+        createPrivateFolderElement("_pending_public", pendingPublic, activePrivateSlug, folderStates),
+      )
+    }
 
-    for (const gid of sortedGroupIds) {
-      const items = grouped.get(gid)
-      if (!items || items.length === 0) continue
-      fragment.appendChild(createPrivateFolderElement(gid, items, activePrivateSlug, folderStates))
+    if (sortedGroupIds.length > 0) {
+      const divider = document.createElement("li")
+      divider.className = "scbc-private-divider"
+      divider.dataset.scbcPrivateDivider = "true"
+      divider.textContent = "Приватные разделы"
+      fragment.appendChild(divider)
+
+      for (const gid of sortedGroupIds) {
+        const items = grouped.get(gid)
+        if (!items || items.length === 0) continue
+        fragment.appendChild(createPrivateFolderElement(gid, items, activePrivateSlug, folderStates))
+      }
     }
 
     const overflowEnd = ul.querySelector(".overflow-end")
@@ -1099,7 +1158,7 @@ function renderPrivatePageInternal(
   const titleEl = ensureArticleTitleEl()
   const metaEl = document.querySelector<HTMLElement>(".page-header .content-meta")
 
-  const article = findCachedPrivateArticle(normalizedSlug)
+  const article = findCachedPrivateArticle(normalizedSlug) ?? findCachedPublicOverride(normalizedSlug)
 
   if (!article) {
     if (titleEl) {
@@ -2046,11 +2105,12 @@ const bridge: ScbcAuthBridge = {
   getCurrentArticleContext() {
     const privateSlug = document.body.dataset.scbcPrivateSlug
     if (privateSlug) {
-      const found = findCachedPrivateArticle(privateSlug)
+      const found = findCachedPrivateArticle(privateSlug) ?? findCachedPublicOverride(privateSlug)
+      const resolvedGroup = document.body.dataset.scbcGroup || found?.group || ""
       return {
         slug: normalizeSlug(privateSlug),
-        group: document.body.dataset.scbcGroup || found?.group || "",
-        isPrivate: true,
+        group: resolvedGroup || "public",
+        isPrivate: !isGroupPublic(resolvedGroup),
       }
     }
     return {
@@ -2078,6 +2138,13 @@ const bridge: ScbcAuthBridge = {
       targetList.push(normalized)
     }
 
+    if (targetIsPublic && Array.isArray(cache.deleted_public_slugs)) {
+      const ns = normalizeSlug(normalized.slug)
+      cache.deleted_public_slugs = cache.deleted_public_slugs.filter(
+        (d) => normalizeSlug(d) !== ns,
+      )
+    }
+
     cache.synced_at = new Date().toISOString()
     persistCache()
 
@@ -2102,6 +2169,40 @@ const bridge: ScbcAuthBridge = {
     }
 
     dispatchStateChange("upsert")
+  },
+
+  removeCachedArticle(slug: string, group: string, newEtag?: string) {
+    const target = normalizeSlug(slug)
+    if (!target) return
+    const isPub = isGroupPublic(group)
+    if (isPub) {
+      cache.public_overrides = cache.public_overrides.filter(
+        (item) => normalizeSlug(item.slug) !== target,
+      )
+      const deleted = new Set((cache.deleted_public_slugs || []).map((s) => normalizeSlug(s)))
+      deleted.add(target)
+      cache.deleted_public_slugs = [...deleted]
+    } else {
+      cache.private_articles = cache.private_articles.filter(
+        (item) => !(normalizeSlug(item.slug) === target && item.group === group),
+      )
+    }
+
+    cache.synced_at = new Date().toISOString()
+    persistCache()
+
+    if (typeof newEtag === "string" && newEtag.trim()) {
+      cachedEtag = newEtag.trim()
+      persistEtag()
+    }
+
+    updateAuthUi()
+    scheduleExplorerInjection()
+    dispatchStateChange("delete")
+  },
+
+  getDeletedPublicSlugs() {
+    return [...(cache.deleted_public_slugs || [])]
   },
 
   authFetch,

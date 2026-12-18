@@ -199,6 +199,18 @@
   }
 }
 
+.scbc-btn--danger-outline {
+  color: var(--scbc-redstone, #ae3838);
+  border-color: color-mix(in oklab, var(--scbc-redstone, #ae3838) 42%, var(--scbc-border-strong));
+
+  @media (hover: hover) {
+    &:hover:not(:disabled) {
+      background-color: color-mix(in oklab, var(--scbc-redstone, #ae3838) 12%, var(--scbc-surface));
+      border-color: var(--scbc-redstone, #ae3838);
+    }
+  }
+}
+
 .scbc-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -594,7 +606,7 @@ dialog.scbc-editor-dialog::backdrop {
 
   @media (min-width: 900px) {
     padding: 0.5rem 0.9rem;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.25fr) minmax(0, 0.9fr) minmax(0, 1.05fr);
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   }
 }
 
@@ -603,6 +615,10 @@ dialog.scbc-editor-dialog::backdrop {
   flex-direction: column;
   gap: 0.22rem;
   min-width: 0;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .scbc-field-label {
@@ -1077,6 +1093,98 @@ dialog.scbc-editor-dialog::backdrop {
   &:focus-visible {
     box-shadow: inset 0 0 0 2px var(--secondary);
   }
+
+  &.is-drop-target {
+    box-shadow: inset 0 0 0 2px var(--secondary);
+    background-color: color-mix(in oklab, var(--secondary) 10%, var(--scbc-slot));
+  }
+}
+
+/* Native <dialog> Delete Confirmation Modal */
+dialog.scbc-delete-dialog {
+  padding: 0;
+  margin: auto;
+  width: min(460px, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
+  border: 1px solid var(--scbc-border-strong);
+  border-radius: var(--scbc-radius-lg, 4px);
+  background-color: var(--scbc-surface);
+  color: var(--dark);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.42);
+  overflow: hidden;
+
+  &[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  &:modal {
+    overscroll-behavior: contain;
+  }
+
+  &::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgba(12, 14, 17, 0.72);
+  }
+}
+
+.scbc-delete-shell {
+  display: flex;
+  flex-direction: column;
+}
+
+.scbc-delete-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.65rem 0.9rem;
+  background-color: var(--scbc-surface-2);
+  border-block-end: 1px solid var(--scbc-border-strong);
+}
+
+.scbc-delete-heading {
+  margin: 0;
+  font-family: var(--headerFont);
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--dark);
+}
+
+.scbc-delete-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.9rem;
+}
+
+.scbc-delete-desc {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--darkgray);
+}
+
+.scbc-delete-target {
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--scbc-radius, 2px);
+  background-color: var(--scbc-slot);
+  border: 1px solid var(--scbc-border-strong);
+  font-family: var(--codeFont);
+  font-size: 0.8rem;
+  color: var(--dark);
+  overflow-wrap: anywhere;
+}
+
+.scbc-delete-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  background-color: var(--scbc-surface-2);
+  border-block-start: 1px solid var(--scbc-border-strong);
 }
 
 .scbc-pane-loading {

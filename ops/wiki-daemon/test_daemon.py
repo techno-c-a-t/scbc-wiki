@@ -264,7 +264,7 @@ class TestWikiDaemonHTTP(unittest.TestCase):
         self.assertIn("scbc_refresh=", cookie_hdr)
         self.assertIn("HttpOnly", cookie_hdr)
         self.assertIn("SameSite=Lax", cookie_hdr)
-        self.assertIn("Path=/api/auth", cookie_hdr)
+        self.assertIn("Path=/api", cookie_hdr)
         self.assertIn("Max-Age=1209600", cookie_hdr)
 
         old_refresh = data["refresh_token"]
@@ -634,6 +634,230 @@ class TestWikiDaemonHTTP(unittest.TestCase):
         self.assertEqual(st, 204)
         self.assertEqual(hdrs.get("access-control-allow-origin"), "https://wiki.technocat.cc")
         self.assertEqual(hdrs.get("access-control-allow-credentials"), "true")
+
+    def _multipart_upload(
+        self,
+        fields: dict[str, str],
+        filename: str,
+        file_bytes: bytes,
+        content_type: str = "image/png",
+        token: str | None = None,
+    ) -> tuple[int, dict[str, str], dict]:
+        import urllib.request
+        import urllib.error
+
+        boundary = "----SCBCTestBoundary7f9a2b"
+        chunks: list[bytes] = []
+        for k, v in fields.items():
+            chunks.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(file_bytes)
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(chunks)
+
+        hdrs = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        }
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/assets/upload",
+            data=body,
+            headers=hdrs,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, json.loads(raw)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, json.loads(raw) if raw else {}
+
+    def test_delete_articles_and_sections_with_protections(self) -> None:
+        st, _, login = self._req("POST", "/api/auth/login", {"username": "technocat", "password": "test-admin-password"})
+        self.assertEqual(st, 200)
+        tok = login["access_token"]
+
+        # Cannot delete public root index or staff root index
+        st, _, _ = self._req("POST", "/api/articles/delete", {"slug": "index", "group": "public"}, token=tok)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req("POST", "/api/articles/delete", {"slug": "staff/index", "group": "staff"}, token=tok)
+        self.assertEqual(st, 400)
+
+        # Create new section guides/index and child guides/getting-started
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/save",
+            {"slug": "guides/index", "group": "public", "title": "Гайды", "tags": ["guides"], "body": "Раздел гайдов."},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/save",
+            {"slug": "guides/getting-started", "group": "public", "title": "Старт", "tags": [], "body": "Текст."},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+
+        # Deleting non-empty section guides/index must fail with 409
+        st, _, err = self._req("POST", "/api/articles/delete", {"slug": "guides/index", "group": "public"}, token=tok)
+        self.assertEqual(st, 409)
+        self.assertIn("не пуст", err.get("error", ""))
+
+        # Delete child first -> 200 + marked in deleted_public_slugs
+        st, _, res = self._req(
+            "POST",
+            "/api/articles/delete",
+            {"slug": "guides/getting-started", "group": "public"},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["commit_sha"])
+        self.assertFalse((self.public_repo / "guides" / "getting-started.md").exists())
+
+        # Now empty section guides/index can be deleted and empty directory pruned
+        st, _, res2 = self._req("POST", "/api/articles/delete", {"slug": "guides/index", "group": "public"}, token=tok)
+        self.assertEqual(st, 200)
+        self.assertFalse((self.public_repo / "guides").exists())
+
+        # Sync lists deleted_public_slugs
+        st, _, sync = self._req("GET", "/api/sync", token=tok)
+        self.assertEqual(st, 200)
+        self.assertIn("guides/getting-started", sync["deleted_public_slugs"])
+        self.assertIn("guides/index", sync["deleted_public_slugs"])
+
+        # Re-creating clears deleted mark
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/save",
+            {"slug": "guides/index", "group": "public", "title": "Гайды 2", "tags": [], "body": "Новый."},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+        st, _, sync2 = self._req("GET", "/api/sync", token=tok)
+        self.assertNotIn("guides/index", sync2["deleted_public_slugs"])
+
+        # Delete private staff article
+        st, _, _ = self._req(
+            "POST",
+            "/api/articles/save",
+            {"slug": "staff/temp-note", "group": "staff", "title": "Временная", "tags": [], "body": "Удалить."},
+            token=tok,
+        )
+        self.assertEqual(st, 200)
+        st, _, del_priv = self._req("POST", "/api/articles/delete", {"slug": "staff/temp-note", "group": "staff"}, token=tok)
+        self.assertEqual(st, 200)
+        self.assertTrue(del_priv["ok"])
+
+    def test_image_upload_resize_limits_dedup_and_private_serving(self) -> None:
+        import io as _io
+        import urllib.request
+        import urllib.error
+        from PIL import Image
+
+        st, login_hdrs, login = self._req("POST", "/api/auth/login", {"username": "technocat", "password": "test-admin-password"})
+        self.assertEqual(st, 200)
+        tok = login["access_token"]
+        cookie_hdr = login_hdrs.get("set-cookie", "").split(";", 1)[0]
+
+        # Build an oversized 2800x1600 RGBA PNG to verify Lanczos resize -> <=1920x1080 JPG
+        img = Image.new("RGBA", (2800, 1600), (45, 180, 120, 200))
+        buf = _io.BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        # Upload to public
+        st, _, up = self._multipart_upload(
+            {"group": "public", "slug": "events/winter-cup"},
+            "screenshot.png",
+            png_bytes,
+            token=tok,
+        )
+        self.assertEqual(st, 201, up)
+        self.assertTrue(up["ok"])
+        self.assertLessEqual(up["width"], 1920)
+        self.assertLessEqual(up["height"], 1080)
+        self.assertTrue(up["path"].startswith("assets/uploads/events/winter-cup/"))
+        self.assertTrue(up["path"].endswith(".jpg"))
+        self.assertTrue(up["markdown"].startswith("![[assets/uploads/events/winter-cup/"))
+        self.assertFalse(up["deduplicated"])
+
+        # Deduplication on identical re-upload
+        st, _, up2 = self._multipart_upload(
+            {"group": "public", "slug": "events/winter-cup"},
+            "copy.png",
+            png_bytes,
+            token=tok,
+        )
+        self.assertEqual(st, 201)
+        self.assertTrue(up2["deduplicated"])
+        self.assertEqual(up2["path"], up["path"])
+
+        # Public asset is fetchable without auth via /api/assets/public/...
+        rel_after_assets = up["path"][len("assets/") :]
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/assets/public/{rel_after_assets}", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.read()[:3] == b"\xff\xd8\xff")
+
+        # Reject SVG / script masquerading as PNG
+        st, _, _ = self._multipart_upload(
+            {"group": "public", "slug": "events/winter-cup"},
+            "evil.png",
+            b"<svg onload=alert(1)></svg>",
+            token=tok,
+        )
+        self.assertEqual(st, 400)
+
+        # Reject post-compression > limit (simulate strict 4MB check via monkeypatching MAX_IMAGE_COMPRESSED_BYTES)
+        orig_limit = daemon.MAX_IMAGE_COMPRESSED_BYTES
+        try:
+            daemon.MAX_IMAGE_COMPRESSED_BYTES = 100
+            st, _, err = self._multipart_upload(
+                {"group": "public", "slug": "events/winter-cup"},
+                "still-big.png",
+                png_bytes,
+                token=tok,
+            )
+            self.assertEqual(st, 413)
+            self.assertIn("4 МБ", err.get("error", ""))
+        finally:
+            daemon.MAX_IMAGE_COMPRESSED_BYTES = orig_limit
+
+        # Upload to private staff group
+        st, _, priv_up = self._multipart_upload(
+            {"group": "staff", "slug": "staff/index"},
+            "secret.png",
+            png_bytes,
+            token=tok,
+        )
+        self.assertEqual(st, 201, priv_up)
+        self.assertTrue(priv_up["url"].startswith("/api/assets/staff/"))
+
+        # Unauthenticated fetch to private asset -> 401
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.port}{priv_up['url']}", timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+
+        # Fetch private asset via scbc_refresh cookie (how native <img> works!) -> 200
+        req_cookie = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{priv_up['url']}",
+            headers={"Cookie": cookie_hdr},
+        )
+        with urllib.request.urlopen(req_cookie, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read()[:3], b"\xff\xd8\xff")
 
 
 if __name__ == "__main__":

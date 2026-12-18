@@ -1,8 +1,9 @@
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir pillow \
     && useradd --uid 1000 --create-home --shell /usr/sbin/nologin wikidaemon \
     && git config --system --add safe.directory '*' \
     && git config --system user.name "SCBC Wiki Daemon" \

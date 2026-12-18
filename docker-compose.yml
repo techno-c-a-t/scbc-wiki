@@ -11,6 +11,12 @@ services:
       PUBLIC_REPO_DIR: /repo/public
       ADMIN_PASSWORD: "${WIKI_ADMIN_PASSWORD:-scbc-admin-2026}"
       JWT_SECRET: "${WIKI_JWT_SECRET:-}"
+      ALLOWED_ORIGIN: "${WIKI_ALLOWED_ORIGIN:-}"
+      COOKIE_SECURE: "${WIKI_COOKIE_SECURE:-false}"
+      PUBLIC_AUTO_PUSH: "${WIKI_PUBLIC_AUTO_PUSH:-false}"
+      PUBLIC_GIT_REMOTE: "${WIKI_PUBLIC_GIT_REMOTE:-origin}"
+      PUBLIC_GIT_BRANCH: "${WIKI_PUBLIC_GIT_BRANCH:-main}"
+      PUBLIC_SSH_KEY_PATH: "${WIKI_PUBLIC_SSH_KEY_PATH:-}"
     volumes:
       - wiki_daemon_data:/data
       - ../scbc-wiki-content:/repo/public:rw

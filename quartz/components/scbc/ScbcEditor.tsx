@@ -64,6 +64,46 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
             </svg>
             <span>Новая статья</span>
           </button>
+
+          <button
+            type="button"
+            class="scbc-btn scbc-btn--section"
+            data-scbc-new-section
+            hidden
+          >
+            <svg
+              class="scbc-pixel-icon"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="currentColor"
+              aria-hidden="true"
+              shape-rendering="crispEdges"
+            >
+              <path d="M1 3h6l1 2h7v8H1V3zm2 2v6h10V7H7L6 5H3z" />
+            </svg>
+            <span>Новый раздел</span>
+          </button>
+
+          <button
+            type="button"
+            class="scbc-btn scbc-btn--danger-outline"
+            data-scbc-delete
+            hidden
+          >
+            <svg
+              class="scbc-pixel-icon"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="currentColor"
+              aria-hidden="true"
+              shape-rendering="crispEdges"
+            >
+              <path d="M5 2h6v1h3v2H2V3h3V2zm-1 4h8v8H4V6zm2 2v4h1V8H6zm3 0v4h1V8H9z" />
+            </svg>
+            <span>Удалить</span>
+          </button>
         </div>
       </div>
 
@@ -214,6 +254,11 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
               <select id="scbc-ed-group" class="scbc-select" data-scbc-group></select>
             </label>
 
+            <label class="scbc-field scbc-field--parent" data-scbc-parent-field hidden>
+              <span class="scbc-field-label">Раздел / папка</span>
+              <select id="scbc-ed-parent" class="scbc-select" data-scbc-parent></select>
+            </label>
+
             <label class="scbc-field scbc-field--tags">
               <span class="scbc-field-label">Теги</span>
               <input
@@ -350,6 +395,33 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
                 >
                   Callout ▾
                 </button>
+                <button
+                  type="button"
+                  class="scbc-tb-btn scbc-tb-btn--accent"
+                  data-cmd="image"
+                  data-scbc-image-btn
+                  title="Загрузить фото (до 16 МБ → JPG 1920×1080; также Ctrl+V или перетаскивание)"
+                >
+                  <svg
+                    class="scbc-pixel-icon"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    aria-hidden="true"
+                    shape-rendering="crispEdges"
+                    style="margin-inline-end: 0.3rem;"
+                  >
+                    <path d="M1 2h14v12H1V2zm2 2v8h10V4H3zm2 2h2v2H5V6zm4 2l3 3H4l2-2 1 1 2-2z" />
+                  </svg>
+                  <span data-scbc-image-label>Фото</span>
+                </button>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  data-scbc-image-input
+                  hidden
+                />
               </div>
             </div>
 
@@ -510,6 +582,56 @@ const ScbcEditor: QuartzComponent = ({ displayClass }: QuartzComponentProps) => 
           </div>
 
           <p class="scbc-sr-only" role="status" aria-live="polite" data-scbc-status></p>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> Delete Confirmation Modal */}
+      <dialog
+        class="scbc-delete-dialog"
+        data-scbc-delete-dialog
+        aria-labelledby="scbc-delete-modal-title"
+      >
+        <div class="scbc-delete-shell">
+          <div class="scbc-delete-header">
+            <h2 id="scbc-delete-modal-title" class="scbc-delete-heading">
+              Удалить страницу?
+            </h2>
+            <button
+              type="button"
+              class="scbc-icon-btn"
+              data-scbc-delete-close
+              aria-label="Закрыть окно удаления"
+            >
+              ×
+            </button>
+          </div>
+          <div class="scbc-delete-body">
+            <p class="scbc-delete-desc" data-scbc-delete-desc>
+              Страница будет удалена из Git-репозитория.
+            </p>
+            <div class="scbc-delete-target" data-scbc-delete-target></div>
+            <label class="scbc-field">
+              <span class="scbc-field-label">Причина удаления (commit message)</span>
+              <input
+                type="text"
+                class="scbc-input"
+                data-scbc-delete-reason
+                placeholder="Например: устаревшая статья"
+                autocomplete="off"
+              />
+            </label>
+            <div class="scbc-editor-alert" role="alert" data-scbc-delete-error hidden>
+              <span class="scbc-alert-text" data-scbc-delete-error-text></span>
+            </div>
+          </div>
+          <div class="scbc-delete-footer">
+            <button type="button" class="scbc-btn scbc-btn--ghost" data-scbc-delete-cancel>
+              Отмена
+            </button>
+            <button type="button" class="scbc-btn scbc-btn--danger" data-scbc-delete-confirm>
+              Удалить
+            </button>
+          </div>
         </div>
       </dialog>
 

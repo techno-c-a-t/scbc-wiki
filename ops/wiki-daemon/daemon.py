@@ -9,21 +9,37 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
+import mimetypes
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+
+try:
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    HAS_PILLOW = True
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+    UnidentifiedImageError = Exception  # type: ignore[assignment,misc]
+    HAS_PILLOW = False
 
 # Ensure sibling md_render module is importable regardless of cwd
 _HERE = Path(__file__).resolve().parent
@@ -36,6 +52,11 @@ ACCESS_TOKEN_TTL = 900  # 15 minutes
 REFRESH_TOKEN_TTL = 14 * 24 * 3600  # 14 days (1209600s)
 MAX_ARTICLE_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MB JSON body limit
+MAX_IMAGE_RAW_BYTES = 16 * 1024 * 1024  # 16 MB max input image before compression
+MAX_IMAGE_COMPRESSED_BYTES = 4 * 1024 * 1024  # 4 MB strict limit after JPG 1920x1080 compression
+MAX_UPLOAD_REQUEST_BYTES = 18 * 1024 * 1024  # 18 MB multipart envelope ceiling
+MAX_IMAGE_DIMENSIONS = (1920, 1080)
+ALLOWED_ASSET_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 VALID_ROLES = {"viewer", "editor", "admin"}
 MEMBER_ACTIONS = {"viewer", "editor", "admin", "remove"}
@@ -215,6 +236,20 @@ def has_unsafe_content(*texts: str) -> bool:
     return False
 
 
+def has_valid_image_magic(data: bytes) -> bool:
+    if len(data) < 12:
+        return False
+    if data[:3] == b"\xff\xd8\xff":  # JPEG
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":  # PNG
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # WebP
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):  # GIF
+        return True
+    return False
+
+
 class APIError(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
@@ -233,15 +268,24 @@ class WikiDaemonApp:
         jwt_secret: str = "",
         allowed_origin: str = "",
         cookie_secure: bool = False,
+        public_auto_push: bool = False,
+        public_git_remote: str = "origin",
+        public_git_branch: str = "main",
+        public_ssh_key_path: str = "",
     ) -> None:
         self.data_dir = Path(data_dir)
         self.public_repo_dir = Path(public_repo_dir)
         self.private_repos_dir = self.data_dir / "private-repos"
         self.db_path = self.data_dir / "wiki.db"
         self.overrides_path = self.data_dir / "public_overrides.json"
+        self.deleted_public_path = self.data_dir / "public_deleted.json"
         self.admin_password = admin_password or "scbc-admin-2026"
         self.allowed_origins = [o.strip() for o in allowed_origin.split(",") if o.strip()]
         self.cookie_secure = cookie_secure
+        self.public_auto_push = public_auto_push
+        self.public_git_remote = (public_git_remote or "origin").strip()
+        self.public_git_branch = (public_git_branch or "main").strip()
+        self.public_ssh_key_path = (public_ssh_key_path or "").strip()
 
         self._db_lock = threading.RLock()
         self._git_lock = threading.RLock()
@@ -315,6 +359,17 @@ class WikiDaemonApp:
             )
             conn.commit()
 
+    def _git_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.public_ssh_key_path:
+            key_path = Path(self.public_ssh_key_path)
+            if key_path.exists():
+                env["GIT_SSH_COMMAND"] = (
+                    f"ssh -i {shlex.quote(str(key_path))} "
+                    "-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+                )
+        return env
+
     def _run_git(self, repo_dir: Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [
             "git",
@@ -329,10 +384,38 @@ class WikiDaemonApp:
         return subprocess.run(
             cmd,
             cwd=str(repo_dir),
+            env=self._git_env(),
             capture_output=True,
             text=True,
             check=check,
         )
+
+    def _git_pull_public_if_enabled(self, repo_root: Path) -> None:
+        if not self.public_auto_push or not (repo_root / ".git").exists():
+            return
+        res = self._run_git(
+            repo_root,
+            ["pull", "--rebase", "--autostash", self.public_git_remote, self.public_git_branch],
+            check=False,
+        )
+        if res.returncode != 0:
+            sys.stderr.write(
+                f"[{now_iso()}] WARN public git pull failed: {res.stderr.strip() or res.stdout.strip()}\n"
+            )
+
+    def _git_push_public_if_enabled(self, repo_root: Path) -> tuple[bool, str | None]:
+        if not self.public_auto_push or not (repo_root / ".git").exists():
+            return False, None
+        res = self._run_git(
+            repo_root,
+            ["push", self.public_git_remote, self.public_git_branch],
+            check=False,
+        )
+        if res.returncode == 0:
+            return True, None
+        err_msg = (res.stderr or res.stdout or "git push failed").strip()
+        sys.stderr.write(f"[{now_iso()}] WARN public git push failed: {err_msg}\n")
+        return False, err_msg
 
     def _init_private_repo(self, group_id: str) -> Path:
         repo_dir = self.private_repos_dir / group_id
@@ -618,6 +701,44 @@ class WikiDaemonApp:
                 "groups": groups,
             }
 
+    def authenticate_refresh_cookie_readonly(self, refresh_token: str | None) -> dict[str, Any]:
+        """Read-only auth check using active scbc_refresh cookie (no rotation) for private <img> assets."""
+        if not refresh_token:
+            raise APIError(401, "Authentication required")
+        payload = jwt_decode(refresh_token, self.jwt_secret, expected_type="refresh")
+        if payload is None or not payload.get("jti"):
+            raise APIError(401, "Invalid or expired session")
+        jti = str(payload["jti"])
+        with self._db_lock, self._connect() as conn:
+            tok_row = conn.execute(
+                "SELECT jti, user_id, expires_at, revoked FROM refresh_tokens WHERE jti = ?",
+                (jti,),
+            ).fetchone()
+            if tok_row is None or int(tok_row["revoked"]) != 0:
+                raise APIError(401, "Session revoked or unknown")
+            try:
+                exp_dt = datetime.fromisoformat(str(tok_row["expires_at"]))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if now_utc() >= exp_dt:
+                    raise APIError(401, "Session expired")
+            except ValueError:
+                raise APIError(401, "Invalid session expiry")
+            user_id = int(tok_row["user_id"])
+            user_row = conn.execute(
+                "SELECT id, username, display_name FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if user_row is None:
+                raise APIError(401, "User no longer exists")
+            groups = self._get_user_groups(conn, user_id)
+            return {
+                "id": int(user_row["id"]),
+                "username": str(user_row["username"]),
+                "display_name": str(user_row["display_name"]),
+                "groups": groups,
+            }
+
     def _require_group_exists(self, conn: sqlite3.Connection, group_id: str) -> sqlite3.Row:
         row = conn.execute(
             "SELECT id, name, description, is_public FROM groups WHERE id = ?",
@@ -657,6 +778,58 @@ class WikiDaemonApp:
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.overrides_path)
+
+    def _remove_public_override(self, slug: str) -> None:
+        with self._db_lock:
+            overrides = self._load_public_overrides()
+            changed = False
+            for key in (slug, f"{slug}/index", slug[:-6] if slug.endswith("/index") else slug):
+                if key in overrides:
+                    overrides.pop(key, None)
+                    changed = True
+            if changed:
+                tmp_path = self.overrides_path.with_suffix(".json.tmp")
+                tmp_path.write_text(
+                    json.dumps(overrides, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp_path, self.overrides_path)
+
+    def _load_deleted_public_slugs(self) -> list[str]:
+        if not self.deleted_public_path.exists():
+            return []
+        try:
+            data = json.loads(self.deleted_public_path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return sorted({str(s) for s in data if isinstance(s, str) and s.strip()})
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def _write_deleted_public_slugs(self, slugs: list[str]) -> None:
+        tmp_path = self.deleted_public_path.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps(sorted(set(slugs)), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, self.deleted_public_path)
+
+    def _mark_public_deleted(self, slug: str) -> None:
+        with self._db_lock:
+            cur = set(self._load_deleted_public_slugs())
+            cur.add(slug)
+            self._write_deleted_public_slugs(list(cur))
+
+    def _unmark_public_deleted(self, slug: str) -> None:
+        with self._db_lock:
+            cur = set(self._load_deleted_public_slugs())
+            removed = False
+            for key in (slug, f"{slug}/index", slug[:-6] if slug.endswith("/index") else slug):
+                if key in cur:
+                    cur.discard(key)
+                    removed = True
+            if removed:
+                self._write_deleted_public_slugs(list(cur))
 
     def _collect_private_articles(self, private_group_ids: list[str]) -> list[dict[str, Any]]:
         articles: list[dict[str, Any]] = []
@@ -706,8 +879,9 @@ class WikiDaemonApp:
         public_overrides = [
             overrides_dict[k] for k in sorted(overrides_dict.keys()) if isinstance(overrides_dict[k], dict)
         ]
+        deleted_public_slugs = self._load_deleted_public_slugs()
 
-        # Deterministic SHA-256 ETag over accessible private articles + public overrides
+        # Deterministic SHA-256 ETag over accessible private articles + public overrides + deletions
         hash_material = {
             "private_groups": private_gids,
             "private_articles": [
@@ -717,6 +891,7 @@ class WikiDaemonApp:
                 (o.get("slug", ""), o.get("markdown", ""), o.get("updated_at", ""))
                 for o in public_overrides
             ],
+            "deleted_public_slugs": deleted_public_slugs,
         }
         canonical = json.dumps(hash_material, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         etag = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -737,6 +912,7 @@ class WikiDaemonApp:
             "synced_at": now_iso(),
             "private_articles": private_articles,
             "public_overrides": public_overrides,
+            "deleted_public_slugs": self._load_deleted_public_slugs(),
         }
         return False, etag, payload
 
@@ -866,7 +1042,11 @@ class WikiDaemonApp:
         msg = commit_message or f"wiki({group_id}): update {norm_slug}"
 
         commit_sha: str | None = None
+        pushed = False
+        push_error: str | None = None
         with self._git_lock:
+            if group_id == "public":
+                self._git_pull_public_if_enabled(repo_root)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_text(raw_markdown, encoding="utf-8")
 
@@ -883,11 +1063,14 @@ class WikiDaemonApp:
                 rev = self._run_git(repo_root, ["rev-parse", "HEAD"], check=False)
                 if rev.returncode == 0:
                     commit_sha = rev.stdout.strip()
+                if group_id == "public":
+                    pushed, push_error = self._git_push_public_if_enabled(repo_root)
 
         html_out = md_render.render_markdown(raw_markdown)
         updated_at = now_iso()
 
         if group_id == "public":
+            self._unmark_public_deleted(norm_slug)
             self._save_public_override(
                 norm_slug,
                 {
@@ -912,9 +1095,317 @@ class WikiDaemonApp:
             "markdown": raw_markdown,
             "html": html_out,
             "commit_sha": commit_sha,
+            "pushed": pushed,
+            "push_error": push_error,
             "etag": etag,
             "updated_at": updated_at,
         }
+
+    def delete_article(self, user: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        group_id = str(data.get("group") or "").strip()
+        if not group_id:
+            raise APIError(400, "Field 'group' is required")
+
+        with self._db_lock, self._connect() as conn:
+            self._require_group_exists(conn, group_id)
+        self._require_role(user, group_id, {"editor", "admin"})
+
+        ok, norm_slug = validate_slug(str(data.get("slug") or ""))
+        if not ok:
+            raise APIError(400, norm_slug)
+
+        if group_id == "public" and norm_slug == "index":
+            raise APIError(400, "Главную страницу вики удалить нельзя")
+        if group_id != "public" and norm_slug in {group_id, f"{group_id}/index", "index"}:
+            raise APIError(400, "Корневую страницу приватной группы удалить нельзя")
+
+        repo_dir = self._repo_dir_for_group(group_id)
+        if not repo_dir.exists():
+            raise APIError(404, f"Repository for group '{group_id}' does not exist")
+
+        repo_root = repo_dir.resolve()
+        file_path, resolved_slug = self._resolve_article_file(repo_root, norm_slug, group_id)
+
+        # Re-check root protection after resolving folder/index.md
+        if group_id == "public" and resolved_slug == "index":
+            raise APIError(400, "Главную страницу вики удалить нельзя")
+        if group_id != "public" and resolved_slug == f"{group_id}/index":
+            raise APIError(400, "Корневую страницу приватной группы удалить нельзя")
+
+        # Prevent accidental wipe of non-empty sections
+        if file_path.name == "index.md" and file_path.parent != repo_root:
+            other_md = [
+                p
+                for p in file_path.parent.rglob("*.md")
+                if p.resolve() != file_path.resolve() and ".git" not in p.parts
+            ]
+            if other_md:
+                raise APIError(
+                    409,
+                    f"Раздел не пуст (внутри ещё {len(other_md)} ст.) — сначала удалите вложенные статьи",
+                )
+
+        rel_posix = file_path.relative_to(repo_root).as_posix()
+        commit_message = str(data.get("commit_message") or "").strip()
+        username = user["username"]
+        author = f"{username} <{username}@scbc.local>"
+        msg = commit_message or f"wiki({group_id}): delete {resolved_slug}"
+
+        commit_sha: str | None = None
+        pushed = False
+        push_error: str | None = None
+        with self._git_lock:
+            if group_id == "public":
+                self._git_pull_public_if_enabled(repo_root)
+            if file_path.exists():
+                file_path.unlink()
+            # Prune empty directories up to repo_root
+            parent = file_path.parent
+            while parent != repo_root and parent.is_relative_to(repo_root):
+                try:
+                    parent.rmdir()
+                    parent = parent.parent
+                except OSError:
+                    break
+
+            if (repo_root / ".git").exists():
+                self._run_git(repo_root, ["add", "-A", "--", rel_posix])
+                status = self._run_git(
+                    repo_root, ["status", "--porcelain", "--", rel_posix]
+                ).stdout.strip()
+                if status:
+                    self._run_git(
+                        repo_root,
+                        ["commit", f"--author={author}", "-m", msg, "--", rel_posix],
+                    )
+                rev = self._run_git(repo_root, ["rev-parse", "HEAD"], check=False)
+                if rev.returncode == 0:
+                    commit_sha = rev.stdout.strip()
+                if group_id == "public":
+                    pushed, push_error = self._git_push_public_if_enabled(repo_root)
+
+        if group_id == "public":
+            self._remove_public_override(resolved_slug)
+            self._mark_public_deleted(resolved_slug)
+
+        etag, _, _ = self._compute_sync_payload(user)
+        return {
+            "ok": True,
+            "slug": resolved_slug,
+            "group": group_id,
+            "commit_sha": commit_sha,
+            "pushed": pushed,
+            "push_error": push_error,
+            "etag": etag,
+        }
+
+    # ------------------------------------------------------------------
+    # Image Assets Upload & Serving
+    # ------------------------------------------------------------------
+
+    def _sanitize_asset_slug_dir(self, slug: str, group_id: str) -> str:
+        raw = (slug or "").strip().strip("/")
+        if raw.endswith(".md"):
+            raw = raw[:-3]
+        if raw.endswith("/index"):
+            raw = raw[:-6].strip("/")
+        if not raw or raw == "index":
+            return "_home" if group_id == "public" else group_id
+        ok, norm = validate_slug(raw)
+        if not ok:
+            return "_general"
+        if group_id != "public" and norm.startswith(f"{group_id}/"):
+            norm = norm[len(group_id) + 1 :] or "_root"
+        return norm
+
+    def upload_asset(
+        self,
+        user: dict[str, Any],
+        group_id: str,
+        slug: str,
+        filename: str,
+        raw_bytes: bytes,
+    ) -> dict[str, Any]:
+        if not HAS_PILLOW or Image is None or ImageOps is None:
+            raise APIError(500, "Pillow image library is not available on server")
+
+        group_id = (group_id or "").strip()
+        if not group_id:
+            raise APIError(400, "Field 'group' is required")
+        with self._db_lock, self._connect() as conn:
+            self._require_group_exists(conn, group_id)
+        self._require_role(user, group_id, {"editor", "admin"})
+
+        original_bytes = len(raw_bytes)
+        if original_bytes == 0:
+            raise APIError(400, "Пустой файл изображения")
+        if original_bytes > MAX_IMAGE_RAW_BYTES:
+            raise APIError(
+                413,
+                f"Файл слишком большой ({original_bytes / (1024 * 1024):.1f} МБ). Лимит до сжатия — 16 МБ",
+            )
+        if not has_valid_image_magic(raw_bytes):
+            raise APIError(400, "Поддерживаются только изображения PNG, JPEG, WebP или GIF")
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img_probe:
+                img_probe.verify()
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                img = ImageOps.exif_transpose(img)
+                # Flatten transparency onto clean neutral canvas before JPEG encoding
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    rgb = bg
+                else:
+                    rgb = img.convert("RGB")
+                rgb.thumbnail(MAX_IMAGE_DIMENSIONS, Image.Resampling.LANCZOS)
+                out_w, out_h = rgb.size
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=85, optimize=True, progressive=True)
+                out_bytes = buf.getvalue()
+        except Image.DecompressionBombError:
+            raise APIError(400, "Изображение имеет слишком высокое разрешение (лимит 40 Мп)")
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+            raise APIError(400, "Повреждённый или неподдерживаемый файл изображения")
+
+        if len(out_bytes) > MAX_IMAGE_COMPRESSED_BYTES:
+            raise APIError(
+                413,
+                f"Даже после сжатия в JPG 1920×1080 файл весит {len(out_bytes) / (1024 * 1024):.2f} МБ (лимит 4 МБ) — загрузка отклонена",
+            )
+
+        slug_dir = self._sanitize_asset_slug_dir(slug, group_id)
+        digest10 = hashlib.sha256(out_bytes).hexdigest()[:10]
+        date_prefix = now_utc().strftime("%Y%m%d")
+
+        repo_dir = self._repo_dir_for_group(group_id)
+        if group_id != "public":
+            self._init_private_repo(group_id)
+        else:
+            repo_dir.mkdir(parents=True, exist_ok=True)
+        repo_root = repo_dir.resolve()
+
+        if group_id == "public":
+            target_dir = (repo_root / "assets" / "uploads" / slug_dir).resolve()
+        else:
+            target_dir = (repo_root / "assets" / slug_dir).resolve()
+
+        if not target_dir.is_relative_to(repo_root):
+            raise APIError(400, "Invalid asset directory")
+
+        deduplicated = False
+        existing_match: Path | None = None
+        if target_dir.is_dir():
+            for cand in target_dir.glob(f"*-{digest10}.jpg"):
+                if cand.is_file():
+                    existing_match = cand
+                    break
+
+        if existing_match is not None:
+            target_file = existing_match
+            deduplicated = True
+        else:
+            target_file = (target_dir / f"{date_prefix}-{digest10}.jpg").resolve()
+            if not target_file.is_relative_to(repo_root):
+                raise APIError(400, "Invalid asset path")
+
+        rel_posix = target_file.relative_to(repo_root).as_posix()
+        commit_sha: str | None = None
+        pushed = False
+        push_error: str | None = None
+
+        username = user["username"]
+        author = f"{username} <{username}@scbc.local>"
+        msg = f"wiki({group_id}): upload asset {rel_posix}"
+
+        with self._git_lock:
+            if not deduplicated:
+                if group_id == "public":
+                    self._git_pull_public_if_enabled(repo_root)
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                target_file.write_bytes(out_bytes)
+                if (repo_root / ".git").exists():
+                    self._run_git(repo_root, ["add", "--", rel_posix])
+                    status = self._run_git(
+                        repo_root, ["status", "--porcelain", "--", rel_posix]
+                    ).stdout.strip()
+                    if status:
+                        self._run_git(
+                            repo_root,
+                            ["commit", f"--author={author}", "-m", msg, "--", rel_posix],
+                        )
+                    rev = self._run_git(repo_root, ["rev-parse", "HEAD"], check=False)
+                    if rev.returncode == 0:
+                        commit_sha = rev.stdout.strip()
+                    if group_id == "public":
+                        pushed, push_error = self._git_push_public_if_enabled(repo_root)
+
+        if group_id == "public":
+            url_path = f"/{rel_posix}"
+            md_snippet = f"![[{rel_posix}]]"
+        else:
+            sub_rel = target_file.relative_to(repo_root / "assets").as_posix()
+            url_path = f"/api/assets/{group_id}/{sub_rel}"
+            alt_text = Path(filename or "image").stem[:48] or "Изображение"
+            md_snippet = f"![{alt_text}]({url_path})"
+
+        return {
+            "ok": True,
+            "group": group_id,
+            "slug": slug_dir,
+            "path": rel_posix,
+            "url": url_path,
+            "markdown": md_snippet,
+            "width": out_w,
+            "height": out_h,
+            "size_bytes": len(out_bytes),
+            "original_bytes": original_bytes,
+            "deduplicated": deduplicated,
+            "commit_sha": commit_sha,
+            "pushed": pushed,
+            "push_error": push_error,
+        }
+
+    def get_asset(
+        self,
+        group_id: str,
+        rel_path: str,
+        auth_header: str | None,
+        refresh_cookie: str | None,
+    ) -> tuple[bytes, str, str]:
+        group_id = (group_id or "").strip()
+        rel_clean = (rel_path or "").strip().lstrip("/")
+        if not group_id or not rel_clean or "\x00" in rel_clean:
+            raise APIError(400, "Invalid asset path")
+
+        parts = rel_clean.split("/")
+        if any(p in ("", ".", "..") or p.startswith(".") for p in parts):
+            raise APIError(400, "Invalid asset path")
+
+        with self._db_lock, self._connect() as conn:
+            self._require_group_exists(conn, group_id)
+
+        if group_id != "public":
+            user: dict[str, Any] | None = None
+            if auth_header and auth_header.startswith("Bearer "):
+                user = self.authenticate_access_token(auth_header)
+            else:
+                user = self.authenticate_refresh_cookie_readonly(refresh_cookie)
+            self._require_role(user, group_id, VALID_ROLES)
+
+        repo_dir = self._repo_dir_for_group(group_id)
+        assets_root = (repo_dir / "assets").resolve()
+        target = (assets_root / rel_clean).resolve()
+        if not target.is_relative_to(assets_root) or not target.is_file():
+            raise APIError(404, "Asset not found")
+        if target.suffix.lower() not in ALLOWED_ASSET_EXTS:
+            raise APIError(403, "Forbidden asset file type")
+
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        cache_control = "public, max-age=604800" if group_id == "public" else "private, max-age=3600"
+        return target.read_bytes(), content_type, cache_control
 
     # ------------------------------------------------------------------
     # Group & Member Management
@@ -1189,7 +1680,7 @@ def make_handler(app: WikiDaemonApp) -> type[BaseHTTPRequestHandler]:
                 f"scbc_refresh={token}",
                 "HttpOnly",
                 "SameSite=Lax",
-                "Path=/api/auth",
+                "Path=/api",
                 f"Max-Age={max_age}",
             ]
             if app.cookie_secure:
@@ -1250,6 +1741,61 @@ def make_handler(app: WikiDaemonApp) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _read_multipart_upload(self) -> tuple[dict[str, str], str, bytes]:
+            ct = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in ct.lower():
+                raise APIError(400, "Expected multipart/form-data Content-Type")
+            cl_raw = self.headers.get("Content-Length")
+            if not cl_raw:
+                raise APIError(400, "Missing Content-Length")
+            try:
+                length = int(cl_raw)
+            except ValueError:
+                raise APIError(400, "Invalid Content-Length")
+            if length <= 0:
+                raise APIError(400, "Empty upload body")
+            if length > MAX_UPLOAD_REQUEST_BYTES:
+                raise APIError(413, "Запрос превышает допустимый лимит загрузки (16 МБ)")
+            raw = self.rfile.read(length)
+            header_prefix = f"Content-Type: {ct}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", "ignore")
+            msg = BytesParser(policy=email_default_policy).parsebytes(header_prefix + raw)
+            if not msg.is_multipart():
+                raise APIError(400, "Malformed multipart form-data")
+            fields: dict[str, str] = {}
+            file_name = "image.jpg"
+            file_bytes: bytes | None = None
+            for part in msg.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                if not name:
+                    continue
+                fname = part.get_filename()
+                payload = part.get_payload(decode=True) or b""
+                if fname is not None or name == "file":
+                    file_name = fname or "image.jpg"
+                    file_bytes = payload
+                else:
+                    fields[str(name)] = payload.decode("utf-8", "replace").strip()
+            if file_bytes is None:
+                raise APIError(400, "Missing 'file' part in upload")
+            return fields, file_name, file_bytes
+
+        def _send_binary(
+            self,
+            status: int,
+            data: bytes,
+            content_type: str,
+            cache_control: str = "no-store",
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in self._cors_headers().items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
         def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Length", "0")
@@ -1300,6 +1846,19 @@ def make_handler(app: WikiDaemonApp) -> type[BaseHTTPRequestHandler]:
                     group_id = unquote(m_members.group(1))
                     result = app.get_group_members(user, group_id)
                     self._send_json(200, result)
+                    return
+
+                m_asset = re.fullmatch(r"/api/assets/([^/]+)/(.+)", path)
+                if m_asset:
+                    group_id = unquote(m_asset.group(1))
+                    rel_path = unquote(m_asset.group(2))
+                    data, ctype, cache_ctrl = app.get_asset(
+                        group_id=group_id,
+                        rel_path=rel_path,
+                        auth_header=self.headers.get("Authorization"),
+                        refresh_cookie=self._get_cookie("scbc_refresh"),
+                    )
+                    self._send_binary(200, data, ctype, cache_ctrl)
                     return
 
                 self._send_json(404, {"error": "Not found"})
@@ -1358,6 +1917,26 @@ def make_handler(app: WikiDaemonApp) -> type[BaseHTTPRequestHandler]:
                     body = self._read_json_body()
                     result = app.save_article(user, body)
                     self._send_json(200, result)
+                    return
+
+                if path == "/api/articles/delete":
+                    user = app.authenticate_access_token(self.headers.get("Authorization"))
+                    body = self._read_json_body()
+                    result = app.delete_article(user, body)
+                    self._send_json(200, result)
+                    return
+
+                if path == "/api/assets/upload":
+                    user = app.authenticate_access_token(self.headers.get("Authorization"))
+                    fields, fname, raw_bytes = self._read_multipart_upload()
+                    result = app.upload_asset(
+                        user=user,
+                        group_id=fields.get("group", ""),
+                        slug=fields.get("slug", ""),
+                        filename=fname,
+                        raw_bytes=raw_bytes,
+                    )
+                    self._send_json(201, result)
                     return
 
                 if path == "/api/groups":
@@ -1431,6 +2010,10 @@ def main() -> None:
     jwt_secret = os.environ.get("JWT_SECRET", "")
     allowed_origin = os.environ.get("ALLOWED_ORIGIN", "")
     cookie_secure = os.environ.get("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+    public_auto_push = os.environ.get("PUBLIC_AUTO_PUSH", "").lower() in {"1", "true", "yes"}
+    public_git_remote = os.environ.get("PUBLIC_GIT_REMOTE", "origin")
+    public_git_branch = os.environ.get("PUBLIC_GIT_BRANCH", "main")
+    public_ssh_key_path = os.environ.get("PUBLIC_SSH_KEY_PATH", "")
 
     app = WikiDaemonApp(
         data_dir=data_dir,
@@ -1439,6 +2022,10 @@ def main() -> None:
         jwt_secret=jwt_secret,
         allowed_origin=allowed_origin,
         cookie_secure=cookie_secure,
+        public_auto_push=public_auto_push,
+        public_git_remote=public_git_remote,
+        public_git_branch=public_git_branch,
+        public_ssh_key_path=public_ssh_key_path,
     )
     server = create_server(host, port, app)
     print(f"SCBC Wiki Daemon listening on http://{host}:{port} (data={data_dir}, public={public_repo_dir})")

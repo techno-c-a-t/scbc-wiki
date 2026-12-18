@@ -9,13 +9,16 @@ declare global {
 }
 
 interface EditorState {
-  mode: "edit" | "create"
+  mode: "edit" | "create" | "create-section"
   originalSlug: string
   originalGroup: string
   initialSnapshot: string
   isDirty: boolean
   isSaving: boolean
   isLoading: boolean
+  isUploading: boolean
+  isDeleting: boolean
+  slugManuallyEdited: boolean
   viewMode: "edit" | "split" | "preview"
   previewTimer: number | null
   toastTimer: number | null
@@ -89,6 +92,9 @@ const state: EditorState = {
   isDirty: false,
   isSaving: false,
   isLoading: false,
+  isUploading: false,
+  isDeleting: false,
+  slugManuallyEdited: false,
   viewMode: "split",
   previewTimer: null,
   toastTimer: null,
@@ -96,6 +102,42 @@ const state: EditorState = {
   wikilinkFiltered: [],
   wikilinkActiveIdx: 0,
   savedSelection: null,
+}
+
+const MAX_UPLOAD_RAW_BYTES = 16 * 1024 * 1024
+
+const RU_TRANSLIT: Record<string, string> = {
+  а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "yo", ж: "zh", з: "z",
+  и: "i", й: "y", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r",
+  с: "s", т: "t", у: "u", ф: "f", х: "h", ц: "ts", ч: "ch", ш: "sh", щ: "sch",
+  ъ: "", ы: "y", ь: "", э: "e", ю: "yu", я: "ya",
+}
+
+function transliterateToSlug(input: string): string {
+  const lower = input.trim().toLowerCase()
+  let out = ""
+  for (const ch of lower) {
+    if (RU_TRANSLIT[ch] !== undefined) {
+      out += RU_TRANSLIT[ch]
+    } else if (/[a-z0-9]/.test(ch)) {
+      out += ch
+    } else if (/[\s\-_/.]+/.test(ch)) {
+      out += "-"
+    }
+  }
+  return out.replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "").slice(0, 64)
+}
+
+function getDeleteDialog(root?: HTMLElement | null): HTMLDialogElement | null {
+  const host = root ?? getRoot()
+  return host?.querySelector<HTMLDialogElement>("[data-scbc-delete-dialog]") ?? null
+}
+
+function isProtectedRootSlug(slug: string, group: string): boolean {
+  const norm = normalizeSlug(slug)
+  if (!norm || norm === "index") return true
+  if (group !== "public" && (norm === group || norm === `${group}/index`)) return true
+  return false
 }
 
 let initialNavHandled = false
@@ -599,6 +641,8 @@ function updateActionBar() {
   const actionsWrap = root.querySelector<HTMLElement>("[data-scbc-actions]")
   const editBtn = root.querySelector<HTMLButtonElement>("[data-scbc-edit]")
   const newBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new]")
+  const newSectionBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new-section]")
+  const deleteBtn = root.querySelector<HTMLButtonElement>("[data-scbc-delete]")
   if (!bar) return
 
   const auth = window.scbcAuth
@@ -611,6 +655,7 @@ function updateActionBar() {
   const editableGroups = auth.getEditableGroups()
   const canEditCurrent = Boolean(ctx.group && auth.canEdit(ctx.group))
   const canCreateNew = editableGroups.length > 0
+  const canDeleteCurrent = canEditCurrent && !isProtectedRootSlug(ctx.slug, ctx.group)
 
   const showGroupBadge = ctx.isPrivate && Boolean(ctx.group)
   if (badge && badgeLabel) {
@@ -622,6 +667,8 @@ function updateActionBar() {
 
   if (editBtn) editBtn.hidden = !canEditCurrent
   if (newBtn) newBtn.hidden = !canCreateNew
+  if (newSectionBtn) newSectionBtn.hidden = !canCreateNew
+  if (deleteBtn) deleteBtn.hidden = !canDeleteCurrent
   if (actionsWrap) actionsWrap.hidden = !canEditCurrent && !canCreateNew
 
   bar.hidden = !showGroupBadge && !canEditCurrent && !canCreateNew
@@ -635,6 +682,7 @@ function getFormValues(dialog: HTMLDialogElement) {
   const titleEl = dialog.querySelector<HTMLInputElement>("[data-scbc-title]")
   const slugEl = dialog.querySelector<HTMLInputElement>("[data-scbc-slug]")
   const groupEl = dialog.querySelector<HTMLSelectElement>("[data-scbc-group]")
+  const parentEl = dialog.querySelector<HTMLSelectElement>("[data-scbc-parent]")
   const tagsEl = dialog.querySelector<HTMLInputElement>("[data-scbc-tags]")
   const bodyEl = dialog.querySelector<HTMLTextAreaElement>("[data-scbc-textarea]")
   const commitEl = dialog.querySelector<HTMLInputElement>("[data-scbc-commit]")
@@ -643,6 +691,7 @@ function getFormValues(dialog: HTMLDialogElement) {
     title: titleEl?.value ?? "",
     slug: slugEl?.value ?? "",
     group: groupEl?.value ?? "public",
+    parent: parentEl?.value ?? "",
     tagsRaw: tagsEl?.value ?? "",
     body: bodyEl?.value ?? "",
     commitMessage: commitEl?.value ?? "",
@@ -651,7 +700,7 @@ function getFormValues(dialog: HTMLDialogElement) {
 
 function buildSnapshot(dialog: HTMLDialogElement): string {
   const v = getFormValues(dialog)
-  return JSON.stringify([v.title, v.slug, v.group, v.tagsRaw, v.body])
+  return JSON.stringify([v.title, v.slug, v.group, v.parent, v.tagsRaw, v.body])
 }
 
 function setDirty(dialog: HTMLDialogElement, dirty: boolean) {
@@ -862,9 +911,136 @@ function populateGroupSelect(dialog: HTMLDialogElement, selectedGroup: string, l
   select.disabled = locked
 }
 
+async function collectSectionsForGroup(group: string): Promise<{ path: string; label: string }[]> {
+  const sections = new Map<string, string>()
+  const deleted = new Set(
+    (window.scbcAuth?.getDeletedPublicSlugs?.() ?? []).map((s) => normalizeSlug(s)),
+  )
+
+  const registerSlug = (rawSlug: string, title?: string) => {
+    const clean = normalizeSlug(rawSlug)
+    if (!clean || clean === "index" || clean.startsWith("tags/")) return
+    if (group === "public" && deleted.has(clean)) return
+    const parts = clean.split("/")
+    // If this is a folder index (e.g. shows/scbc-games/index), register the folder itself with its title
+    if (parts[parts.length - 1] === "index" && parts.length >= 2) {
+      const folder = parts.slice(0, -1).join("/")
+      sections.set(folder, title && title.trim() ? `${folder} — ${title.trim()}` : folder)
+    }
+    // Register all ancestor directories
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = parts.slice(0, i).join("/")
+      if (!sections.has(prefix)) {
+        sections.set(prefix, prefix)
+      }
+    }
+  }
+
+  if (group === "public") {
+    try {
+      const globalFetchData = (
+        globalThis as unknown as { fetchData?: Promise<Record<string, ContentDetails>> }
+      ).fetchData
+      if (globalFetchData) {
+        const index = await globalFetchData
+        for (const [slug, details] of Object.entries(index || {})) {
+          registerSlug(slug, details?.title)
+        }
+      }
+    } catch {
+      // ignore fetchData failure
+    }
+  }
+
+  const cached = window.scbcAuth?.getAllCachedArticles?.() ?? []
+  for (const item of cached) {
+    if (item.group !== group) continue
+    registerSlug(item.slug, item.title)
+  }
+
+  if (group !== "public" && !sections.has(group)) {
+    sections.set(group, `${group} — ${getGroupDisplayName(group)}`)
+  }
+
+  const result: { path: string; label: string }[] = []
+  if (group === "public") {
+    result.push({ path: "", label: "Корень (/)" })
+  }
+  const sortedKeys = [...sections.keys()].sort((a, b) => a.localeCompare(b, "ru"))
+  for (const key of sortedKeys) {
+    result.push({ path: key, label: sections.get(key) || key })
+  }
+  return result
+}
+
+async function populateParentSelect(
+  dialog: HTMLDialogElement,
+  group: string,
+  preferredParent = "",
+) {
+  const field = dialog.querySelector<HTMLElement>("[data-scbc-parent-field]")
+  const select = dialog.querySelector<HTMLSelectElement>("[data-scbc-parent]")
+  if (!field || !select) return
+
+  if (state.mode === "edit") {
+    field.hidden = true
+    return
+  }
+
+  field.hidden = false
+  const items = await collectSectionsForGroup(group)
+  select.textContent = ""
+  for (const item of items) {
+    const opt = document.createElement("option")
+    opt.value = item.path
+    opt.textContent = item.label
+    select.appendChild(opt)
+  }
+
+  const prefClean = normalizeSlug(preferredParent)
+  const hasPreferred = items.some((it) => it.path === prefClean)
+  if (hasPreferred) {
+    select.value = prefClean
+  } else if (group !== "public" && items.some((it) => it.path === group)) {
+    select.value = group
+  } else if (items.length > 0) {
+    select.value = items[0].path
+  }
+  updateSlugHint(dialog)
+}
+
+function composeTargetSlug(dialog: HTMLDialogElement): { ok: boolean; slug: string; error?: string } {
+  const v = getFormValues(dialog)
+  const raw = v.slug.trim()
+  if (!raw) {
+    return { ok: false, slug: "", error: "Укажите путь (slug) латиницей." }
+  }
+  const check = validateSlugInput(raw)
+  if (!check.ok) {
+    return { ok: false, slug: "", error: check.error || "Некорректный путь (slug)." }
+  }
+
+  let composed = check.normalized
+  if (state.mode !== "edit") {
+    const parent = normalizeSlug(v.parent)
+    if (parent && !composed.startsWith(`${parent}/`) && !composed.includes("/")) {
+      composed = `${parent}/${composed}`
+    }
+    if (v.group !== "public" && !composed.startsWith(`${v.group}/`)) {
+      composed = `${v.group}/${composed}`
+    }
+    if (state.mode === "create-section" && !composed.endsWith("/index")) {
+      composed = `${composed}/index`
+    }
+  } else if (v.group !== "public" && !composed.startsWith(`${v.group}/`)) {
+    composed = `${v.group}/${composed}`
+  }
+
+  return { ok: true, slug: composed }
+}
+
 function updateSlugHint(dialog: HTMLDialogElement) {
   const slugEl = dialog.querySelector<HTMLInputElement>("[data-scbc-slug]")
-  const groupEl = dialog.querySelector<HTMLSelectElement>("[data-scbc-group]")
   const hintEl = dialog.querySelector<HTMLElement>("[data-scbc-slug-hint]")
   if (!slugEl || !hintEl) return
 
@@ -875,33 +1051,29 @@ function updateSlugHint(dialog: HTMLDialogElement) {
     return
   }
 
-  const group = groupEl?.value || "public"
   const raw = slugEl.value.trim()
   if (!raw) {
     slugEl.classList.remove("is-invalid")
     hintEl.classList.remove("is-error")
-    hintEl.textContent = group === "public" ? "например: members/new-player" : `например: ${group}/notes`
+    hintEl.textContent =
+      state.mode === "create-section" ? "например: guides" : "автотранслит из заголовка"
     return
   }
 
-  const check = validateSlugInput(raw)
-  if (!check.ok) {
+  const composed = composeTargetSlug(dialog)
+  if (!composed.ok) {
     slugEl.classList.add("is-invalid")
     hintEl.classList.add("is-error")
     hintEl.textContent = "Только a-z, 0-9, -, _ и /"
   } else {
     slugEl.classList.remove("is-invalid")
     hintEl.classList.remove("is-error")
-    const previewSlug =
-      group !== "public" && !check.normalized.startsWith(`${group}/`)
-        ? `${group}/${check.normalized}`
-        : check.normalized
-    hintEl.textContent = `→ ${previewSlug}.md`
+    hintEl.textContent = `→ ${composed.slug}.md`
   }
 }
 
 /* ==========================================================================
-   Opening Editor (Edit Existing vs Create New)
+   Opening Editor (Edit Existing vs Create Article vs Create Section)
    ========================================================================== */
 
 async function extractErrorMessage(res: Response, fallback: string): Promise<string> {
@@ -918,12 +1090,13 @@ async function extractErrorMessage(res: Response, fallback: string): Promise<str
 function applyFieldsToDialog(
   dialog: HTMLDialogElement,
   opts: {
-    mode: "edit" | "create"
+    mode: "edit" | "create" | "create-section"
     title: string
     slug: string
     group: string
     tags: string[]
     body: string
+    preferredParent?: string
   },
 ) {
   const modePill = dialog.querySelector<HTMLElement>("[data-scbc-mode-pill]")
@@ -935,36 +1108,56 @@ function applyFieldsToDialog(
   const commitEl = dialog.querySelector<HTMLInputElement>("[data-scbc-commit]")
   const fmPanel = dialog.querySelector<HTMLElement>("[data-scbc-fm-panel]")
   const fmToggle = dialog.querySelector<HTMLButtonElement>("[data-scbc-fm-toggle]")
+  const parentField = dialog.querySelector<HTMLElement>("[data-scbc-parent-field]")
 
   state.mode = opts.mode
   state.originalSlug = opts.slug
   state.originalGroup = opts.group
+  state.slugManuallyEdited = opts.mode === "edit"
 
   if (modePill) {
-    modePill.textContent = opts.mode === "create" ? "Новая статья" : "Редактирование"
+    modePill.textContent =
+      opts.mode === "create-section"
+        ? "Новый раздел"
+        : opts.mode === "create"
+          ? "Новая статья"
+          : "Редактирование"
   }
   if (heading) {
     heading.textContent =
-      opts.mode === "create"
-        ? "Создать статью"
-        : opts.title.trim() || opts.slug || "Редактирование статьи"
+      opts.mode === "create-section"
+        ? "Создать раздел / подраздел"
+        : opts.mode === "create"
+          ? "Создать статью"
+          : opts.title.trim() || opts.slug || "Редактирование статьи"
   }
 
-  if (titleEl) titleEl.value = opts.title
+  if (titleEl) {
+    titleEl.value = opts.title
+    titleEl.placeholder =
+      opts.mode === "create-section" ? "Название раздела (например: Гайды)" : "Название статьи"
+  }
   if (slugEl) {
     slugEl.value = opts.slug
     slugEl.readOnly = opts.mode === "edit"
+    slugEl.placeholder = opts.mode === "create-section" ? "guides" : "new-article"
   }
   populateGroupSelect(dialog, opts.group, opts.mode === "edit")
+  if (parentField) {
+    parentField.hidden = opts.mode === "edit"
+  }
+  if (opts.mode !== "edit") {
+    void populateParentSelect(dialog, opts.group, opts.preferredParent || "")
+  }
   if (tagsEl) tagsEl.value = formatTagsInput(opts.tags)
   if (bodyEl) bodyEl.value = opts.body
   if (commitEl) commitEl.value = ""
 
-  // On mobile: expand frontmatter when creating a new article, collapse when editing to maximize writing area
+  // Expand metadata panel automatically when creating a new page/section; collapse on edit to maximize writing area
   if (fmPanel && fmToggle) {
-    const expandMobile = opts.mode === "create"
-    fmPanel.classList.toggle("is-collapsed-mobile", !expandMobile)
-    fmToggle.setAttribute("aria-expanded", expandMobile ? "true" : "false")
+    const expandMeta = opts.mode !== "edit"
+    fmPanel.classList.toggle("is-collapsed-mobile", !expandMeta)
+    fmToggle.setAttribute("aria-expanded", expandMeta ? "true" : "false")
   }
 
   setAlert(dialog, null)
@@ -1061,7 +1254,16 @@ async function openEditModal() {
   }
 }
 
-function openCreateModal() {
+function inferCurrentSectionPath(slug: string, group: string): string {
+  const clean = normalizeSlug(slug)
+  if (!clean || clean === "index") return group === "public" ? "" : group
+  if (clean.endsWith("/index")) return clean.slice(0, -6)
+  const parts = clean.split("/")
+  if (parts.length > 1) return parts.slice(0, -1).join("/")
+  return group === "public" ? "" : group
+}
+
+function openCreateModal(kind: "article" | "section" = "article") {
   const auth = window.scbcAuth
   const dialog = getDialog()
   if (!auth || !dialog) return
@@ -1071,17 +1273,19 @@ function openCreateModal() {
 
   const ctx = auth.getCurrentArticleContext()
   const defaultGroup = auth.canEdit(ctx.group) ? ctx.group : editableGroups[0]
+  const preferredParent = inferCurrentSectionPath(ctx.slug, defaultGroup)
 
   const isDesktop = window.matchMedia(DESKTOP_MQ).matches
   setViewMode(dialog, isDesktop ? "split" : "edit")
 
   applyFieldsToDialog(dialog, {
-    mode: "create",
+    mode: kind === "section" ? "create-section" : "create",
     title: "",
-    slug: defaultGroup === "public" ? "" : `${defaultGroup}/`,
+    slug: "",
     group: defaultGroup,
     tags: [],
-    body: "",
+    body: kind === "section" ? "Описание нового раздела.\n" : "",
+    preferredParent,
   })
 
   if (!dialog.open) dialog.showModal()
@@ -1141,7 +1345,7 @@ async function handleSave(dialog: HTMLDialogElement) {
     return
   }
 
-  const slugCheck = validateSlugInput(v.slug)
+  const slugCheck = composeTargetSlug(dialog)
   if (!slugCheck.ok) {
     setAlert(dialog, slugCheck.error || "Некорректный путь (slug).")
     dialog.querySelector<HTMLInputElement>("[data-scbc-slug]")?.focus()
@@ -1153,10 +1357,9 @@ async function handleSave(dialog: HTMLDialogElement) {
     return
   }
 
-  let finalSlug = slugCheck.normalized
-  if (group !== "public" && !finalSlug.startsWith(`${group}/`)) {
-    finalSlug = `${group}/${finalSlug}`
-  }
+  const finalSlug = slugCheck.slug
+  const finalBody =
+    !body.trim() && state.mode === "create-section" ? `Раздел **${title}**.\n` : body
 
   setSaving(dialog, true)
 
@@ -1169,7 +1372,7 @@ async function handleSave(dialog: HTMLDialogElement) {
         group,
         title,
         tags,
-        body,
+        body: finalBody,
         commit_message: commitMessage,
       }),
     })
@@ -1217,20 +1420,12 @@ async function handleSave(dialog: HTMLDialogElement) {
 
     if (isSamePage) {
       updateCurrentPageDomAfterSave(savedItem)
-    } else if (savedGroup !== "public") {
+    } else if (savedGroup !== "public" || state.mode !== "edit") {
+      // Render immediately from cache via #private/<slug> so newly created public pages/sections work before Quartz rebuilds
       auth.renderPrivatePage(savedSlug)
     } else {
       const targetUrl = new URL(`${getSiteRootPath()}${savedSlug}`, window.location.origin)
-      if (state.mode === "create") {
-        // Public page may not yet be built statically by Quartz; render cleanly in place & update URL
-        updateCurrentPageDomAfterSave(savedItem)
-        document.body.dataset.slug = savedSlug
-        try {
-          window.history.pushState({}, "", targetUrl)
-        } catch {
-          // ignore history error
-        }
-      } else if (typeof window.spaNavigate === "function") {
+      if (typeof window.spaNavigate === "function") {
         window.spaNavigate(targetUrl, false)
       } else {
         window.location.assign(targetUrl.href)
@@ -1372,6 +1567,209 @@ function insertBlockSnippet(textarea: HTMLTextAreaElement, snippet: string) {
   replaceRangePreservingUndo(textarea, start, end, full, cursor, cursor)
 }
 
+/* ==========================================================================
+   Image Upload (POST /api/assets/upload) & Article Deletion (POST /api/articles/delete)
+   ========================================================================== */
+
+async function handleImageUpload(dialog: HTMLDialogElement, file: File) {
+  const auth = window.scbcAuth
+  const textarea = dialog.querySelector<HTMLTextAreaElement>("[data-scbc-textarea]")
+  const imgBtn = dialog.querySelector<HTMLButtonElement>("[data-scbc-image-btn]")
+  const imgLabel = dialog.querySelector<HTMLElement>("[data-scbc-image-label]")
+  if (!auth || !textarea || state.isUploading) return
+
+  setAlert(dialog, null)
+
+  if (!file || file.size === 0) {
+    setAlert(dialog, "Выбран пустой файл изображения.")
+    return
+  }
+  if (file.size > MAX_UPLOAD_RAW_BYTES) {
+    setAlert(
+      dialog,
+      `Файл слишком большой (${(file.size / (1024 * 1024)).toFixed(1)} МБ). Лимит до сжатия — 16 МБ.`,
+    )
+    return
+  }
+  if (file.type && !/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
+    setAlert(dialog, "Поддерживаются только изображения PNG, JPEG, WebP или GIF.")
+    return
+  }
+
+  const v = getFormValues(dialog)
+  const group = v.group || "public"
+  const composed = composeTargetSlug(dialog)
+  const slugHint = composed.ok ? composed.slug : v.parent || state.originalSlug || "_general"
+
+  state.isUploading = true
+  if (imgBtn) imgBtn.disabled = true
+  if (imgLabel) imgLabel.textContent = "Загрузка…"
+
+  try {
+    const fd = new FormData()
+    fd.append("group", group)
+    fd.append("slug", slugHint)
+    fd.append("file", file, file.name || "image.png")
+
+    const res = await auth.authFetch("/api/assets/upload", {
+      method: "POST",
+      body: fd,
+    })
+
+    if (!res.ok) {
+      const errMsg = await extractErrorMessage(res, "Не удалось загрузить изображение.")
+      setAlert(dialog, errMsg)
+      announceStatus(dialog, `Ошибка загрузки: ${errMsg}`)
+      return
+    }
+
+    const data = (await res.json()) as Record<string, unknown>
+    const snippet =
+      typeof data.markdown === "string" && data.markdown
+        ? data.markdown
+        : typeof data.path === "string"
+          ? `![[${data.path}]]`
+          : ""
+    if (!snippet) {
+      setAlert(dialog, "Сервер не вернул путь загруженного изображения.")
+      return
+    }
+
+    insertBlockSnippet(textarea, snippet)
+    updateStats(dialog)
+    refreshDirtyState(dialog)
+    updatePreviewNow(dialog)
+
+    const w = typeof data.width === "number" ? data.width : 0
+    const h = typeof data.height === "number" ? data.height : 0
+    const kb = typeof data.size_bytes === "number" ? Math.max(1, Math.round(data.size_bytes / 1024)) : 0
+    const dedup = data.deduplicated === true
+    showToast(
+      dedup
+        ? `Вставлено из архива (${w}×${h} · ${kb} КБ)`
+        : `Фото загружено (${w}×${h} · ${kb} КБ)`,
+    )
+  } catch {
+    setAlert(dialog, "Сетевая ошибка при загрузке изображения.")
+  } finally {
+    state.isUploading = false
+    if (imgBtn) imgBtn.disabled = false
+    if (imgLabel) imgLabel.textContent = "Фото"
+  }
+}
+
+function setDeleteError(dlg: HTMLDialogElement, msg: string | null) {
+  const box = dlg.querySelector<HTMLElement>("[data-scbc-delete-error]")
+  const txt = dlg.querySelector<HTMLElement>("[data-scbc-delete-error-text]")
+  if (!box || !txt) return
+  if (!msg) {
+    box.hidden = true
+    txt.textContent = ""
+  } else {
+    txt.textContent = msg
+    box.hidden = false
+  }
+}
+
+function openDeleteModal() {
+  const auth = window.scbcAuth
+  const dlg = getDeleteDialog()
+  if (!auth || !dlg) return
+
+  const ctx = auth.getCurrentArticleContext()
+  if (!auth.canEdit(ctx.group) || isProtectedRootSlug(ctx.slug, ctx.group)) return
+
+  const targetEl = dlg.querySelector<HTMLElement>("[data-scbc-delete-target]")
+  const descEl = dlg.querySelector<HTMLElement>("[data-scbc-delete-desc]")
+  const reasonEl = dlg.querySelector<HTMLInputElement>("[data-scbc-delete-reason]")
+  const confirmBtn = dlg.querySelector<HTMLButtonElement>("[data-scbc-delete-confirm]")
+
+  const domTitle = document.querySelector<HTMLElement>("h1.article-title")?.textContent?.trim() || ctx.slug
+  if (descEl) {
+    descEl.textContent = `Страница «${domTitle}» будет удалена коммитом в Git-репозитории (${getGroupDisplayName(ctx.group)}).`
+  }
+  if (targetEl) {
+    targetEl.textContent = `${ctx.group} / ${ctx.slug}.md`
+  }
+  if (reasonEl) reasonEl.value = ""
+  if (confirmBtn) {
+    confirmBtn.disabled = false
+    confirmBtn.textContent = "Удалить"
+  }
+  setDeleteError(dlg, null)
+  if (!dlg.open) dlg.showModal()
+}
+
+async function handleConfirmDelete(dlg: HTMLDialogElement) {
+  const auth = window.scbcAuth
+  if (!auth || state.isDeleting) return
+
+  const ctx = auth.getCurrentArticleContext()
+  if (!auth.canEdit(ctx.group) || isProtectedRootSlug(ctx.slug, ctx.group)) return
+
+  const reasonEl = dlg.querySelector<HTMLInputElement>("[data-scbc-delete-reason]")
+  const confirmBtn = dlg.querySelector<HTMLButtonElement>("[data-scbc-delete-confirm]")
+
+  state.isDeleting = true
+  setDeleteError(dlg, null)
+  if (confirmBtn) {
+    confirmBtn.disabled = true
+    confirmBtn.textContent = "Удаление…"
+  }
+
+  try {
+    const res = await auth.authFetch("/api/articles/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: ctx.slug,
+        group: ctx.group,
+        commit_message: reasonEl?.value.trim() || "",
+      }),
+    })
+
+    if (!res.ok) {
+      const errMsg = await extractErrorMessage(res, "Не удалось удалить страницу.")
+      setDeleteError(dlg, errMsg)
+      return
+    }
+
+    const data = (await res.json()) as Record<string, unknown>
+    const deletedSlug = typeof data.slug === "string" && data.slug ? data.slug : ctx.slug
+    const newEtag = typeof data.etag === "string" ? data.etag : undefined
+    const commitSha = typeof data.commit_sha === "string" ? data.commit_sha.trim() : ""
+
+    auth.removeCachedArticle(deletedSlug, ctx.group, newEtag)
+    dlg.close("deleted")
+
+    const shortSha = commitSha ? commitSha.slice(0, 7) : ""
+    showToast(shortSha ? `Удалено · commit ${shortSha}` : "Страница удалена")
+
+    if (ctx.group !== "public") {
+      auth.renderPrivatePage(`${ctx.group}/index`)
+    } else {
+      const homeUrl = new URL(getSiteRootPath(), window.location.origin)
+      if (document.body.dataset.scbcPrivateSlug) {
+        delete document.body.dataset.scbcPrivateSlug
+        delete document.body.dataset.scbcGroup
+      }
+      if (typeof window.spaNavigate === "function") {
+        window.spaNavigate(homeUrl, false)
+      } else {
+        window.location.assign(homeUrl.href)
+      }
+    }
+  } catch {
+    setDeleteError(dlg, "Сетевая ошибка при удалении страницы.")
+  } finally {
+    state.isDeleting = false
+    if (confirmBtn) {
+      confirmBtn.disabled = false
+      confirmBtn.textContent = "Удалить"
+    }
+  }
+}
+
 function handleToolbarCommand(dialog: HTMLDialogElement, cmd: string, triggerBtn?: HTMLElement) {
   const textarea = dialog.querySelector<HTMLTextAreaElement>("[data-scbc-textarea]")
   if (!textarea) return
@@ -1382,6 +1780,15 @@ function handleToolbarCommand(dialog: HTMLDialogElement, cmd: string, triggerBtn
   }
   if (cmd === "callout-menu") {
     toggleCalloutPicker(dialog, triggerBtn)
+    return
+  }
+  if (cmd === "image") {
+    closePickers(dialog)
+    const input = dialog.querySelector<HTMLInputElement>("[data-scbc-image-input]")
+    if (input) {
+      input.value = ""
+      input.click()
+    }
     return
   }
 
@@ -1729,7 +2136,10 @@ function bindEditorDom() {
 
   const editBtn = root.querySelector<HTMLButtonElement>("[data-scbc-edit]")
   const newBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new]")
+  const newSectionBtn = root.querySelector<HTMLButtonElement>("[data-scbc-new-section]")
+  const deleteBtn = root.querySelector<HTMLButtonElement>("[data-scbc-delete]")
   const dialog = getDialog(root)
+  const deleteDialog = getDeleteDialog(root)
 
   if (editBtn) {
     const onEdit = () => void openEditModal()
@@ -1738,9 +2148,39 @@ function bindEditorDom() {
   }
 
   if (newBtn) {
-    const onNew = () => openCreateModal()
+    const onNew = () => openCreateModal("article")
     newBtn.addEventListener("click", onNew)
     window.addCleanup(() => newBtn.removeEventListener("click", onNew))
+  }
+
+  if (newSectionBtn) {
+    const onNewSection = () => openCreateModal("section")
+    newSectionBtn.addEventListener("click", onNewSection)
+    window.addCleanup(() => newSectionBtn.removeEventListener("click", onNewSection))
+  }
+
+  if (deleteBtn) {
+    const onDelete = () => openDeleteModal()
+    deleteBtn.addEventListener("click", onDelete)
+    window.addCleanup(() => deleteBtn.removeEventListener("click", onDelete))
+  }
+
+  if (deleteDialog) {
+    const delClose = deleteDialog.querySelector<HTMLButtonElement>("[data-scbc-delete-close]")
+    const delCancel = deleteDialog.querySelector<HTMLButtonElement>("[data-scbc-delete-cancel]")
+    const delConfirm = deleteDialog.querySelector<HTMLButtonElement>("[data-scbc-delete-confirm]")
+    const onDelClose = () => {
+      if (!state.isDeleting) deleteDialog.close("cancel")
+    }
+    const onDelConfirm = () => void handleConfirmDelete(deleteDialog)
+    delClose?.addEventListener("click", onDelClose)
+    delCancel?.addEventListener("click", onDelClose)
+    delConfirm?.addEventListener("click", onDelConfirm)
+    window.addCleanup(() => {
+      delClose?.removeEventListener("click", onDelClose)
+      delCancel?.removeEventListener("click", onDelClose)
+      delConfirm?.removeEventListener("click", onDelConfirm)
+    })
   }
 
   if (!dialog) return
@@ -1851,10 +2291,11 @@ function bindEditorDom() {
     window.addCleanup(() => fmToggle.removeEventListener("click", onFmToggle))
   }
 
-  // Frontmatter inputs -> dirty tracking + live preview + slug hint
+  // Frontmatter inputs -> dirty tracking + auto-transliterate slug + live preview + slug hint
   const titleEl = dialog.querySelector<HTMLInputElement>("[data-scbc-title]")
   const slugEl = dialog.querySelector<HTMLInputElement>("[data-scbc-slug]")
   const groupEl = dialog.querySelector<HTMLSelectElement>("[data-scbc-group]")
+  const parentEl = dialog.querySelector<HTMLSelectElement>("[data-scbc-parent]")
   const tagsEl = dialog.querySelector<HTMLInputElement>("[data-scbc-tags]")
   const textarea = dialog.querySelector<HTMLTextAreaElement>("[data-scbc-textarea]")
   const modalTitle = dialog.querySelector<HTMLElement>("[data-scbc-modal-title]")
@@ -1862,7 +2303,12 @@ function bindEditorDom() {
   const onMetaInput = () => {
     if (modalTitle && titleEl) {
       modalTitle.textContent =
-        titleEl.value.trim() || (state.mode === "create" ? "Создать статью" : state.originalSlug)
+        titleEl.value.trim() ||
+        (state.mode === "create-section"
+          ? "Создать раздел / подраздел"
+          : state.mode === "create"
+            ? "Создать статью"
+            : state.originalSlug)
     }
     updateSlugHint(dialog)
     updateFmMobileSummary(dialog)
@@ -1870,27 +2316,54 @@ function bindEditorDom() {
     schedulePreviewUpdate(dialog)
   }
 
-  const onGroupChange = () => {
-    if (state.mode === "create" && slugEl && groupEl) {
-      const gid = groupEl.value
-      const cur = slugEl.value.trim()
-      if (!cur || /^[a-z0-9_-]+\/$/.test(cur)) {
-        slugEl.value = gid === "public" ? "" : `${gid}/`
-      }
+  const onTitleInput = () => {
+    if (state.mode !== "edit" && !state.slugManuallyEdited && titleEl && slugEl) {
+      slugEl.value = transliterateToSlug(titleEl.value)
     }
     onMetaInput()
   }
 
-  titleEl?.addEventListener("input", onMetaInput)
-  slugEl?.addEventListener("input", onMetaInput)
+  const onSlugInput = () => {
+    if (state.mode !== "edit") {
+      state.slugManuallyEdited = Boolean(slugEl?.value.trim())
+    }
+    onMetaInput()
+  }
+
+  const onGroupChange = () => {
+    if (state.mode !== "edit" && groupEl) {
+      void populateParentSelect(dialog, groupEl.value, "")
+    }
+    onMetaInput()
+  }
+
+  const onParentChange = () => {
+    onMetaInput()
+  }
+
+  titleEl?.addEventListener("input", onTitleInput)
+  slugEl?.addEventListener("input", onSlugInput)
   tagsEl?.addEventListener("input", onMetaInput)
   groupEl?.addEventListener("change", onGroupChange)
+  parentEl?.addEventListener("change", onParentChange)
   window.addCleanup(() => {
-    titleEl?.removeEventListener("input", onMetaInput)
-    slugEl?.removeEventListener("input", onMetaInput)
+    titleEl?.removeEventListener("input", onTitleInput)
+    slugEl?.removeEventListener("input", onSlugInput)
     tagsEl?.removeEventListener("input", onMetaInput)
     groupEl?.removeEventListener("change", onGroupChange)
+    parentEl?.removeEventListener("change", onParentChange)
   })
+
+  // Image file input + clipboard paste + drag-and-drop upload
+  const imgInput = dialog.querySelector<HTMLInputElement>("[data-scbc-image-input]")
+  if (imgInput) {
+    const onImgInputChange = () => {
+      const file = imgInput.files?.[0]
+      if (file) void handleImageUpload(dialog, file)
+    }
+    imgInput.addEventListener("change", onImgInputChange)
+    window.addCleanup(() => imgInput.removeEventListener("change", onImgInputChange))
+  }
 
   // Textarea live input & keyboard shortcuts (Ctrl/Cmd+S, Ctrl/Cmd+B, Ctrl/Cmd+I, Tab)
   if (textarea) {
@@ -1930,11 +2403,56 @@ function bindEditorDom() {
       }
     }
 
+    const onTextareaPaste = (evt: ClipboardEvent) => {
+      const items = evt.clipboardData?.items
+      if (!items) return
+      for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const file = item.getAsFile()
+          if (file) {
+            evt.preventDefault()
+            void handleImageUpload(dialog, file)
+            return
+          }
+        }
+      }
+    }
+
+    const onTextareaDragOver = (evt: DragEvent) => {
+      if (evt.dataTransfer?.types?.includes("Files")) {
+        evt.preventDefault()
+        textarea.classList.add("is-drop-target")
+      }
+    }
+
+    const onTextareaDragLeave = () => {
+      textarea.classList.remove("is-drop-target")
+    }
+
+    const onTextareaDrop = (evt: DragEvent) => {
+      textarea.classList.remove("is-drop-target")
+      const files = evt.dataTransfer?.files
+      if (!files || files.length === 0) return
+      const imgFile = Array.from(files).find((f) => f.type.startsWith("image/"))
+      if (imgFile) {
+        evt.preventDefault()
+        void handleImageUpload(dialog, imgFile)
+      }
+    }
+
     textarea.addEventListener("input", onBodyInput)
     textarea.addEventListener("keydown", onTextareaKeyDown)
+    textarea.addEventListener("paste", onTextareaPaste)
+    textarea.addEventListener("dragover", onTextareaDragOver)
+    textarea.addEventListener("dragleave", onTextareaDragLeave)
+    textarea.addEventListener("drop", onTextareaDrop)
     window.addCleanup(() => {
       textarea.removeEventListener("input", onBodyInput)
       textarea.removeEventListener("keydown", onTextareaKeyDown)
+      textarea.removeEventListener("paste", onTextareaPaste)
+      textarea.removeEventListener("dragover", onTextareaDragOver)
+      textarea.removeEventListener("dragleave", onTextareaDragLeave)
+      textarea.removeEventListener("drop", onTextareaDrop)
     })
   }
 
