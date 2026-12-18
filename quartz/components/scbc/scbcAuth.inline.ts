@@ -1832,7 +1832,7 @@ async function handleAdminAddUserSubmit(evt: SubmitEvent, dialog: HTMLDialogElem
   const fd = new FormData(form)
   const username = String(fd.get("username") || "").trim()
   const displayName = String(fd.get("display_name") || "").trim()
-  const password = String(fd.get("password") || "")
+  const password = String(fd.get("password") || "").trim()
   const role = String(fd.get("role") || "editor")
 
   if (!username) {

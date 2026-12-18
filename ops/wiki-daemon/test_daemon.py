@@ -331,7 +331,7 @@ class TestWikiDaemonHTTP(unittest.TestCase):
         )
         self.assertEqual(st, 201)
 
-        # Duplicate username rejected with 409
+        # Duplicate username rejected with 409 when creating with a password
         st, _, _ = self._req(
             "POST",
             "/api/groups/staff/users",
@@ -339,6 +339,24 @@ class TestWikiDaemonHTTP(unittest.TestCase):
             token=admin_tok,
         )
         self.assertEqual(st, 409)
+
+        # Adding existing user to another group via /users with empty password succeeds
+        st, _, add_ex = self._req(
+            "POST",
+            "/api/groups/public/users",
+            {"username": "alice", "password": "", "role": "editor"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201, add_ex)
+        self.assertTrue(add_ex.get("added_existing"))
+        # Restore alice to viewer in public via /members so subsequent assertions remain unchanged
+        st, _, _ = self._req(
+            "POST",
+            "/api/groups/public/members",
+            {"username": "alice", "role": "remove"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200)
 
         _, _, alice_login = self._login("alice", "pw1234")
         alice_tok = alice_login["access_token"]

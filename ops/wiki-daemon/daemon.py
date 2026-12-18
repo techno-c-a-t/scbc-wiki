@@ -1770,10 +1770,28 @@ class WikiDaemonApp:
 
         if not USERNAME_RE.fullmatch(username):
             raise APIError(400, "Invalid username (2-48 ASCII letters, digits, '_', '.', '-')")
-        if not isinstance(password, str) or len(password) < 4:
-            raise APIError(400, "Password must be at least 4 characters")
         if role not in VALID_ROLES:
             raise APIError(400, "Role must be one of: viewer, editor, admin")
+
+        # If password is omitted/empty, attach an existing user to this group instead of creating a new account
+        if not isinstance(password, str) or not password.strip():
+            with self._db_lock, self._connect() as conn:
+                self._require_group_exists(conn, group_id)
+                self._require_role(user, group_id, {"admin"})
+                existing = conn.execute(
+                    "SELECT id FROM users WHERE username = ?", (username,)
+                ).fetchone()
+            if existing is None:
+                raise APIError(
+                    400,
+                    f"Аккаунт @{username} не найден. Укажите пароль (от 4 символов), чтобы создать нового пользователя",
+                )
+            res = self.update_group_member(user, group_id=group_id, username=username, role=role)
+            res["added_existing"] = True
+            return res
+
+        if len(password) < 4:
+            raise APIError(400, "Password must be at least 4 characters")
 
         with self._db_lock, self._connect() as conn:
             self._require_group_exists(conn, group_id)
