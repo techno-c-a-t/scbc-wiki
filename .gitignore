@@ -8,6 +8,11 @@ tsconfig.tsbuildinfo
 .quartz-cache
 private/
 content/
+.env
+.env.*
+!.env.example
+ops/**/.env
+ops/**/secrets/
 __pycache__/
 *.pyc
 .replit

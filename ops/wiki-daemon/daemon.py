@@ -364,9 +364,12 @@ class WikiDaemonApp:
         if self.public_ssh_key_path:
             key_path = Path(self.public_ssh_key_path)
             if key_path.exists():
+                known_hosts = self.data_dir / "known_hosts"
                 env["GIT_SSH_COMMAND"] = (
                     f"ssh -i {shlex.quote(str(key_path))} "
-                    "-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+                    "-o IdentitiesOnly=yes "
+                    "-o StrictHostKeyChecking=accept-new "
+                    f"-o UserKnownHostsFile={shlex.quote(str(known_hosts))}"
                 )
         return env
 

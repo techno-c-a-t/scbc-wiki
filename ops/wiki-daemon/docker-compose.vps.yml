@@ -1,0 +1,35 @@
+services:
+  wiki-daemon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_UID: "${WIKI_UID:-1000}"
+        APP_GID: "${WIKI_GID:-1000}"
+    container_name: scbc-wiki-daemon
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WIKI_DAEMON_PORT:-8091}:8091"
+    env_file:
+      - .env
+    environment:
+      PORT: "8091"
+      DATA_DIR: /data
+      PUBLIC_REPO_DIR: /repo/public
+      ADMIN_PASSWORD: "${WIKI_ADMIN_PASSWORD:?Set WIKI_ADMIN_PASSWORD in .env}"
+      JWT_SECRET: "${WIKI_JWT_SECRET:?Set WIKI_JWT_SECRET in .env}"
+      ALLOWED_ORIGIN: "${WIKI_ALLOWED_ORIGIN:-https://wiki.technocat.cc}"
+      COOKIE_SECURE: "${WIKI_COOKIE_SECURE:-true}"
+      PUBLIC_AUTO_PUSH: "${WIKI_PUBLIC_AUTO_PUSH:-true}"
+      PUBLIC_GIT_REMOTE: "${WIKI_PUBLIC_GIT_REMOTE:-origin}"
+      PUBLIC_GIT_BRANCH: "${WIKI_PUBLIC_GIT_BRANCH:-main}"
+      PUBLIC_SSH_KEY_PATH: "/run/secrets/content_deploy_key"
+    volumes:
+      - wiki_daemon_data:/data
+      - "${WIKI_CONTENT_DIR:?Set WIKI_CONTENT_DIR in .env}:/repo/public:rw"
+      - "${WIKI_SSH_KEY_HOST_PATH:?Set WIKI_SSH_KEY_HOST_PATH in .env}:/run/secrets/content_deploy_key:ro"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  wiki_daemon_data:
