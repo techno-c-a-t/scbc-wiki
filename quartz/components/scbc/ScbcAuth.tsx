@@ -237,11 +237,13 @@ const ScbcAuth: QuartzComponent = ({ displayClass }: QuartzComponentProps) => {
                     class="scbc-input"
                     type="text"
                     name="username"
+                    list="scbc-existing-users"
                     autocapitalize="none"
                     spellcheck={false}
                     required
                     placeholder="username"
                   />
+                  <datalist id="scbc-existing-users" data-scbc-existing-users></datalist>
                 </div>
                 <div class="scbc-field">
                   <label class="scbc-label" for="scbc-add-display-name">

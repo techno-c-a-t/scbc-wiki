@@ -1537,6 +1537,30 @@ async function loadAdminGroupMembers(dialog: HTMLDialogElement, groupId: string)
     const data = await res.json()
     const members = normalizeMembersResponse(data)
 
+    // Populate datalist of existing accounts not yet in this group for 1-click selection
+    const existingList = dialog.querySelector<HTMLDataListElement>("[data-scbc-existing-users]")
+    if (existingList) {
+      existingList.textContent = ""
+      const memberSet = new Set(members.map((m) => m.username.toLowerCase()))
+      const allUsersRaw =
+        data && typeof data === "object" && Array.isArray((data as Record<string, unknown>).all_users)
+          ? ((data as Record<string, unknown>).all_users as unknown[])
+          : []
+      for (const u of allUsersRaw) {
+        if (!u || typeof u !== "object") continue
+        const rec = u as Record<string, unknown>
+        const uname = typeof rec.username === "string" ? rec.username.trim() : ""
+        if (!uname || memberSet.has(uname.toLowerCase())) continue
+        const dname = typeof rec.display_name === "string" ? rec.display_name.trim() : ""
+        const opt = document.createElement("option")
+        opt.value = uname
+        if (dname && dname !== uname) {
+          opt.label = `${dname} (@${uname})`
+        }
+        existingList.appendChild(opt)
+      }
+    }
+
     if (countEl) {
       countEl.textContent = `${members.length} уч.`
     }
@@ -1820,24 +1844,56 @@ async function handleAdminAddUserSubmit(evt: SubmitEvent, dialog: HTMLDialogElem
   setAdminStatus(dialog, "", "info")
 
   try {
-    const body: Record<string, unknown> = { username, role }
-    if (password) body.password = password
-    if (displayName) body.display_name = displayName
+    const isExistingFlow = !password
+    const endpoint = isExistingFlow
+      ? `/api/groups/${encodeURIComponent(groupId)}/members`
+      : `/api/groups/${encodeURIComponent(groupId)}/users`
 
-    const res = await authFetch(`/api/groups/${encodeURIComponent(groupId)}/users`, {
+    const body: Record<string, unknown> = isExistingFlow
+      ? { username, role }
+      : {
+          username,
+          password,
+          role,
+          ...(displayName ? { display_name: displayName } : {}),
+        }
+
+    const res = await authFetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     })
 
     if (!res.ok) {
+      if (isExistingFlow && res.status === 404) {
+        setAdminStatus(
+          dialog,
+          `Аккаунт @${username} не найден. Чтобы создать новый аккаунт, укажите пароль (от 4 символов).`,
+          "error",
+        )
+        return
+      }
+      if (!isExistingFlow && res.status === 409) {
+        setAdminStatus(
+          dialog,
+          `Аккаунт @${username} уже существует. Оставьте поле «Пароль» пустым, чтобы добавить его в эту группу.`,
+          "error",
+        )
+        return
+      }
       const msg = await extractErrorMessage(res, "Не удалось добавить или создать пользователя.")
       setAdminStatus(dialog, msg, "error")
       return
     }
 
     form.reset()
-    setAdminStatus(dialog, `Пользователь @${username} добавлен в группу ${groupId}.`, "success")
+    setAdminStatus(
+      dialog,
+      isExistingFlow
+        ? `Пользователь @${username} добавлен в группу ${groupId} (роль: ${role}).`
+        : `Аккаунт @${username} создан и добавлен в группу ${groupId} (роль: ${role}).`,
+      "success",
+    )
     await loadAdminGroupMembers(dialog, groupId)
   } catch {
     setAdminStatus(dialog, "Сетевая ошибка при добавлении пользователя.", "error")
